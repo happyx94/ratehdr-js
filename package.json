@@ -1,0 +1,62 @@
+{
+  "name": "ratehdr",
+  "version": "0.1.0",
+  "description": "Parse rate limit headers (Retry-After, IETF RateLimit, OpenAI, Anthropic, GitHub) and retry fetch on 429. Zero dependencies.",
+  "keywords": [
+    "rate-limit",
+    "ratelimit",
+    "retry-after",
+    "429",
+    "retry",
+    "fetch",
+    "backoff",
+    "headers",
+    "openai",
+    "anthropic",
+    "github",
+    "cloudflare"
+  ],
+  "license": "Apache-2.0",
+  "author": "Lu Labs",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/happyx94/ratehdr-js.git"
+  },
+  "homepage": "https://github.com/happyx94/ratehdr-js#readme",
+  "bugs": {
+    "url": "https://github.com/happyx94/ratehdr-js/issues"
+  },
+  "type": "module",
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/cjs/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node scripts/test.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p test/types/tsconfig.json",
+    "prepack": "node scripts/build.mjs"
+  },
+  "devDependencies": {
+    "typescript": "~5.7.0"
+  }
+}

@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / node ${{ matrix.node }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        node: [18, 20, 22, 24]
+        include:
+          - os: windows-latest
+            node: 22
+          - os: macos-latest
+            node: 22
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm ci
+      - run: npm run build
+      - run: npm run typecheck
+      - run: npm test
+
+  deno-bun:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+      - uses: oven-sh/setup-bun@v2
+      - run: npm ci
+      - run: npm run build
+      - name: smoke test
+        run: |
+          cat > smoke.mjs <<'JS'
+          import { parse, withRetry } from './dist/esm/index.js';
+          const info = parse(new Headers({ 'retry-after': '2', 'x-ratelimit-remaining-tokens': '0', 'x-ratelimit-reset-tokens': '6m0s' }), 0);
+          if (info.waitFor() !== 2000 || info.find('tokens').reset.getTime() !== 360000) throw new Error('bad parse');
+          let n = 0;
+          const f = withRetry(async () => new Response('', { status: n++ ? 200 : 429, headers: { 'retry-after-ms': '5' } }));
+          if ((await f('https://example.test/')).status !== 200 || n !== 2) throw new Error('bad retry');
+          console.log('ok');
+          JS
+          deno run smoke.mjs
+          bun smoke.mjs
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm pack --dry-run
+      - run: npx --yes publint@0.3 --strict
+      - run: npx --yes @arethetypeswrong/cli --pack .

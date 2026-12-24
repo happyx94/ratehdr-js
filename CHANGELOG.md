@@ -1,0 +1,11 @@
+# Changelog
+
+## 0.1.0
+
+First release. Port of the Go package github.com/happyx94/ratehdr v0.1.x.
+
+- `parse` reads `Retry-After`, `retry-after-ms`, IETF `RateLimit`/`RateLimit-Policy` (draft 12, plus
+  the `r`/`t` form from drafts 08 to 11), the draft 06 `RateLimit-*` trio, OpenAI-style
+  `x-ratelimit-*-{name}`, Anthropic `anthropic-ratelimit-*`, and GitHub/OpenRouter `x-ratelimit-*`.
+- `waitFor` and `waitForRetry` say how long to wait before retrying.
+- `withRetry` wraps fetch and retries 429 and 503 with header-based waits or capped, jittered backoff.

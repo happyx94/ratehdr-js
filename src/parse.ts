@@ -1,0 +1,643 @@
+import { intParam, parseSFList, strParam } from './sf.js';
+
+/**
+ * A header family. `RateLimitInfo.sources` lists the schemes that matched.
+ *
+ * - `retry-after`: Retry-After or retry-after-ms.
+ * - `ietf`: the structured RateLimit / RateLimit-Policy pair.
+ * - `ietf-legacy`: the RateLimit-Limit / -Remaining / -Reset trio.
+ * - `openai`: x-ratelimit-{limit,remaining,reset}-{name}, also used by Azure OpenAI, Groq and Mistral.
+ * - `anthropic`: anthropic-*-{limit,remaining,reset}.
+ * - `x-ratelimit`: x-ratelimit-{limit,remaining,reset} without a suffix (GitHub, OpenRouter and others).
+ */
+export type Scheme = 'retry-after' | 'ietf' | 'ietf-legacy' | 'openai' | 'anthropic' | 'x-ratelimit';
+
+/** All schemes, in the order used for sorting. */
+export const SCHEMES: readonly Scheme[] = Object.freeze([
+  'retry-after',
+  'ietf',
+  'ietf-legacy',
+  'openai',
+  'anthropic',
+  'x-ratelimit',
+] as const);
+
+/**
+ * What a limit counts. Other values are passed through in lower case with "-"
+ * replaced by "_" (for example the IETF quota unit "content_bytes").
+ * `concurrent_requests` caps requests in flight, not a count per window.
+ */
+export type Kind =
+  | 'requests'
+  | 'tokens'
+  | 'input_tokens'
+  | 'output_tokens'
+  | 'concurrent_requests'
+  // eslint-disable-next-line @typescript-eslint/ban-types
+  | (string & {});
+
+/** One rate limit bucket reported by the server. Fields the server did not send are undefined. */
+export interface Limit {
+  /**
+   * Identifies the bucket within its scheme: "requests", "project-tokens",
+   * "priority-input-tokens", an IETF policy name, or a GitHub resource such as
+   * "core". Never empty.
+   */
+  name: string;
+  kind: Kind;
+  scheme: Scheme;
+  /** Size of the bucket. */
+  max: number | undefined;
+  remaining: number | undefined;
+  /** Only sent by some APIs (x-ratelimit-used on GitHub). */
+  used: number | undefined;
+  /** When the bucket is expected to be full again (for IETF RateLimit, the end of the window). */
+  reset: Date | undefined;
+  /** Length of the quota window in milliseconds, if the server says so. */
+  windowMs: number | undefined;
+}
+
+/** Anything that looks like a set of response headers. */
+export type HeadersInput =
+  | { forEach(cb: (value: string, key: string) => void): void; get(name: string): string | null }
+  | Iterable<readonly [string, HeaderValue]>
+  | Readonly<Record<string, HeaderValue>>;
+
+/** A header value as found in fetch Headers, Node's IncomingHttpHeaders, axios and friends. */
+export type HeaderValue = string | number | readonly string[] | null | undefined;
+
+// Epoch thresholds for the reset heuristic. 1e9 seconds is 2001-09-09 and 1e12
+// milliseconds is the same instant, so any real delta is far below the first
+// and any epoch-seconds value is far below the second. 1e14 ms (about year
+// 5138) is the upper bound: larger values are most likely microseconds or
+// nanoseconds and are rejected rather than guessed at.
+const EPOCH_SECONDS_MIN = 1e9;
+const EPOCH_MILLIS_MIN = 1e12;
+const EPOCH_MILLIS_MAX = 1e14;
+
+// The largest time a Date can hold, in ms from the epoch.
+const DATE_MAX_MS = 8.64e15;
+
+function toDate(ms: number): Date | undefined {
+  return Number.isFinite(ms) && Math.abs(ms) <= DATE_MAX_MS ? new Date(ms) : undefined;
+}
+
+/** Waits too large to represent are clamped to this many milliseconds. */
+export const MAX_WAIT_MS = Number.MAX_SAFE_INTEGER;
+
+/** The parsed result. */
+export class RateLimitInfo {
+  /** The time passed to parse. Relative values are resolved against it. */
+  readonly at: Date;
+  /** Schemes that matched at least one header, in SCHEMES order. */
+  readonly sources: readonly Scheme[];
+  /** Sorted by scheme, then name. */
+  readonly limits: readonly Limit[];
+  /**
+   * The server's requested delay in milliseconds, or undefined if it sent
+   * none. A Retry-After date in the past gives 0; a huge value is clamped to
+   * MAX_WAIT_MS.
+   */
+  readonly retryAfterMs: number | undefined;
+
+  /** @internal */
+  constructor(at: Date, sources: readonly Scheme[], limits: readonly Limit[], retryAfterMs: number | undefined) {
+    this.at = at;
+    this.sources = sources;
+    this.limits = limits;
+    this.retryAfterMs = retryAfterMs;
+  }
+
+  /** Reports whether scheme s matched. */
+  has(s: Scheme): boolean {
+    return this.sources.includes(s);
+  }
+
+  /** Returns the first limit of the given kind. */
+  find(kind: Kind): Limit | undefined {
+    return this.limits.find((l) => l.kind === kind);
+  }
+
+  /**
+   * How long to wait in milliseconds, measured from `at`, before a retry is
+   * expected to succeed. Retry-After wins when present. Otherwise it is the
+   * latest reset among limits with nothing remaining. Undefined if the
+   * headers give no basis for a wait; fall back to your own backoff.
+   *
+   * Some APIs round remaining counts (Anthropic rounds tokens to the nearest
+   * thousand), so an empty bucket on a successful response is only a hint.
+   */
+  waitFor(): number | undefined {
+    if (this.retryAfterMs !== undefined) return this.retryAfterMs;
+    const at = this.at.getTime();
+    let wait: number | undefined;
+    for (const l of this.limits) {
+      if (l.remaining !== 0 || !l.reset) continue;
+      const d = Math.max(0, l.reset.getTime() - at);
+      if (wait === undefined || d > wait) wait = d;
+    }
+    return wait;
+  }
+
+  /**
+   * waitFor for a response that was already rejected (429 or 503). If
+   * waitFor has no answer, it falls back to the earliest future reset among
+   * all limits: a server that refused without saying which bucket is empty
+   * (OpenAI often does) will usually accept the request once the next bucket
+   * refills. Undefined if no limit has a future reset.
+   */
+  waitForRetry(): number | undefined {
+    return retryWait(this)?.ms;
+  }
+}
+
+/**
+ * Like waitForRetry, but also reports whether the wait was stated by the
+ * server (Retry-After or an empty bucket) rather than guessed.
+ * @internal
+ */
+export function retryWait(info: RateLimitInfo): { ms: number; stated: boolean } | undefined {
+  const w = info.waitFor();
+  if (w !== undefined) return { ms: w, stated: true };
+  const at = info.at.getTime();
+  let ms: number | undefined;
+  for (const l of info.limits) {
+    if (!l.reset) continue;
+    const d = l.reset.getTime() - at;
+    if (d > 0 && (ms === undefined || d < ms)) ms = d;
+  }
+  return ms === undefined ? undefined : { ms, stated: false };
+}
+
+/**
+ * Reads rate limit headers. `now` is when the response was received (default
+ * Date.now()); relative values are resolved against it. Header names are
+ * matched case-insensitively. Unknown or malformed values are skipped; parse
+ * never throws.
+ */
+export function parse(headers: HeadersInput, now: Date | number = Date.now()): RateLimitInfo {
+  const nowMs = typeof now === 'number' ? now : now.getTime();
+  const { vals, rl, rlp } = collect(headers);
+
+  const sources = new Set<Scheme>();
+  const retryAfterMs = parseRetryAfter(vals, nowMs);
+  if (retryAfterMs !== undefined) sources.add('retry-after');
+
+  const limits = [
+    ...parseIETF(rl, rlp, nowMs),
+    ...parseIETFLegacy(vals, nowMs),
+    ...parseSuffixed(vals, nowMs),
+    ...parseAnthropic(vals, nowMs),
+    ...parseXRateLimit(vals, nowMs),
+  ];
+  for (const l of limits) sources.add(l.scheme);
+  limits.sort((a, b) => {
+    const s = SCHEMES.indexOf(a.scheme) - SCHEMES.indexOf(b.scheme);
+    if (s !== 0) return s;
+    return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+  });
+  return new RateLimitInfo(
+    toDate(nowMs) ?? new Date(),
+    Object.freeze(SCHEMES.filter((s) => sources.has(s))),
+    Object.freeze(limits),
+    retryAfterMs,
+  );
+}
+
+function toList(v: HeaderValue): string[] {
+  if (v === null || v === undefined) return [];
+  if (typeof v === 'string') return [v];
+  if (typeof v === 'number') return [String(v)];
+  return Array.from(v, String);
+}
+
+function isHeadersLike(h: unknown): h is { forEach(cb: (value: string, key: string) => void): void } {
+  const o = h as { forEach?: unknown; get?: unknown };
+  return typeof o.forEach === 'function' && typeof o.get === 'function' && !Array.isArray(h);
+}
+
+// Lower-cased name -> first non-empty value, plus all values of the structured
+// fields, which may span several lines. If the input holds the same name under
+// several spellings, keys are taken in sorted order and the first one wins, so
+// the result does not depend on insertion order.
+function collect(headers: HeadersInput): { vals: Map<string, string>; rl: string[]; rlp: string[] } {
+  const byKey = new Map<string, string[]>();
+  const add = (k: string, v: HeaderValue) => {
+    const list = byKey.get(k);
+    if (list) list.push(...toList(v));
+    else byKey.set(k, toList(v));
+  };
+  if (headers && typeof headers === 'object') {
+    if (isHeadersLike(headers)) {
+      headers.forEach((v, k) => add(k, v));
+    } else if (typeof (headers as Iterable<unknown>)[Symbol.iterator] === 'function') {
+      for (const pair of headers as Iterable<readonly [string, HeaderValue]>) {
+        if (Array.isArray(pair) && typeof pair[0] === 'string') add(pair[0], pair[1] as HeaderValue);
+      }
+    } else {
+      for (const k of Object.keys(headers)) add(k, (headers as Record<string, HeaderValue>)[k]);
+    }
+  }
+
+  const keys = [...byKey.keys()].sort();
+  const vals = new Map<string, string>();
+  const rl: string[] = [];
+  const rlp: string[] = [];
+  for (const k of keys) {
+    const vs = byKey.get(k)!;
+    const lk = k.toLowerCase();
+    if (lk === 'ratelimit') {
+      rl.push(...vs);
+      continue;
+    }
+    if (lk === 'ratelimit-policy') {
+      rlp.push(...vs);
+      continue;
+    }
+    for (const raw of vs) {
+      const v = raw.trim();
+      if (v !== '') {
+        if (!vals.has(lk)) vals.set(lk, v);
+        break;
+      }
+    }
+  }
+  return { vals, rl, rlp };
+}
+
+// Retry-After (RFC 9110 section 10.2.3) and retry-after-ms. retry-after-ms is
+// preferred when both are present because it is more precise; the OpenAI SDKs
+// do the same.
+//
+// https://www.rfc-editor.org/rfc/rfc9110#section-10.2.3
+// https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/quota
+function parseRetryAfter(vals: Map<string, string>, nowMs: number): number | undefined {
+  const ms = vals.get('retry-after-ms');
+  if (ms !== undefined) {
+    const f = parsePlainFloat(ms);
+    if (f !== undefined) return clampMs(f);
+  }
+  const v = vals.get('retry-after');
+  if (v === undefined) return undefined;
+  const s = parsePlainFloat(v);
+  if (s !== undefined) return clampMs(s * 1000);
+  const t = parseHTTPDate(v);
+  if (t !== undefined) return clampMs(t - nowMs);
+  return undefined;
+}
+
+// Digits with an optional dot. Values too large for a double come back as
+// Infinity; the spec only allows integers, but fractions show up in the wild.
+function parsePlainFloat(v: string): number | undefined {
+  if (!isPlainNumber(v)) return undefined;
+  const f = Number(v);
+  return Number.isNaN(f) ? undefined : f;
+}
+
+function clampMs(ms: number): number {
+  if (!(ms > 0)) return 0;
+  return ms >= MAX_WAIT_MS ? MAX_WAIT_MS : ms;
+}
+
+function isPlainNumber(v: string): boolean {
+  return /^[0-9]*\.?[0-9]*$/.test(v) && /[0-9]/.test(v);
+}
+
+/** @internal */
+export function parseCount(raw: string): number | undefined {
+  const v = raw.trim();
+  // Some servers send "100.0".
+  if (!/^\+?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/.test(v)) return undefined;
+  const n = Number(v);
+  return Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+}
+
+/**
+ * Turns a reset value into epoch milliseconds. Accepts RFC 3339 timestamps
+ * (Anthropic), HTTP-dates, Go-style durations such as "1s", "6m0s", "20ms"
+ * (OpenAI, Groq), and bare numbers, resolved by size: >= 1e12 is Unix
+ * milliseconds (OpenRouter), >= 1e9 is Unix seconds (GitHub), anything
+ * smaller is seconds from now (IETF, Azure OpenAI). Values above 1e14 are
+ * rejected; they are most likely microseconds or nanoseconds.
+ * @internal
+ */
+export function parseReset(raw: string, nowMs: number): number | undefined {
+  const v = raw.trim();
+  if (v === '') return undefined;
+  if (isPlainNumber(v)) {
+    const f = Number(v);
+    if (!Number.isFinite(f)) return undefined;
+    if (f >= EPOCH_MILLIS_MIN) return f > EPOCH_MILLIS_MAX ? undefined : Math.trunc(f);
+    if (f >= EPOCH_SECONDS_MIN) return f * 1000;
+    return nowMs + f * 1000;
+  }
+  const t = parseRFC3339(v) ?? parseHTTPDate(v);
+  if (t !== undefined) return t;
+  const d = parseDuration(v);
+  return d === undefined ? undefined : nowMs + d;
+}
+
+const UNIT_MS: Record<string, number> = { ns: 1e-6, us: 1e-3, 'µs': 1e-3, 'μs': 1e-3, ms: 1, s: 1000, m: 60000, h: 3600000 };
+
+/**
+ * Parses a non-negative Go duration string ("1h2m3.5s", "20ms", "0") into
+ * milliseconds.
+ * @internal
+ */
+export function parseDuration(v: string): number | undefined {
+  let s = v.startsWith('+') ? v.slice(1) : v;
+  if (s === '0') return 0;
+  if (s === '') return undefined;
+  const re = /^([0-9]*)(?:\.([0-9]*))?(ns|us|µs|μs|ms|s|m|h)/;
+  let total = 0;
+  while (s !== '') {
+    const m = re.exec(s);
+    if (!m || (m[1] === '' && (m[2] === undefined || m[2] === ''))) return undefined;
+    total += Number(`${m[1] || '0'}.${m[2] || '0'}`) * UNIT_MS[m[3]!]!;
+    s = s.slice(m[0].length);
+  }
+  return Number.isFinite(total) ? total : undefined;
+}
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function utc(y: number, mo: number, d: number, h: number, mi: number, s: number): number | undefined {
+  if (mo < 0 || h > 23 || mi > 59 || s > 59) return undefined;
+  const t = Date.UTC(y, mo, d, h, mi, s);
+  const dt = new Date(t);
+  // Date.UTC maps years 0-99 to 1900-1999; undo that.
+  if (y < 100) dt.setUTCFullYear(y);
+  if (dt.getUTCDate() !== d || dt.getUTCMonth() !== mo) return undefined;
+  return dt.getTime();
+}
+
+const IMF = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) ([A-Z][a-z]{2}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/;
+const RFC850 =
+  /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\d{2})-([A-Z][a-z]{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) GMT$/;
+const ASCTIME = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) ([A-Z][a-z]{2}) ([ \d]\d) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/;
+
+/**
+ * Parses the three HTTP-date formats of RFC 9110 section 5.6.7 into epoch
+ * milliseconds. Stricter than Date.parse on purpose.
+ * @internal
+ */
+export function parseHTTPDate(v: string): number | undefined {
+  let m = IMF.exec(v);
+  if (m) return utc(+m[3]!, MONTHS.indexOf(m[2]!), +m[1]!, +m[4]!, +m[5]!, +m[6]!);
+  m = RFC850.exec(v);
+  if (m) {
+    const yy = +m[3]!;
+    return utc(yy >= 69 ? 1900 + yy : 2000 + yy, MONTHS.indexOf(m[2]!), +m[1]!, +m[4]!, +m[5]!, +m[6]!);
+  }
+  m = ASCTIME.exec(v);
+  if (m) return utc(+m[6]!, MONTHS.indexOf(m[1]!), +m[2]!.trim(), +m[3]!, +m[4]!, +m[5]!);
+  return undefined;
+}
+
+const RFC3339 = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d+)?(?:Z|([+-])(\d{2}):(\d{2}))$/;
+
+/** @internal */
+export function parseRFC3339(v: string): number | undefined {
+  const m = RFC3339.exec(v);
+  if (!m) return undefined;
+  const t = utc(+m[1]!, +m[2]! - 1, +m[3]!, +m[4]!, +m[5]!, +m[6]!);
+  if (t === undefined) return undefined;
+  let ms = t + (m[7] ? Number(`0${m[7]}`) * 1000 : 0);
+  if (m[8]) {
+    const oh = +m[9]!;
+    const om = +m[10]!;
+    if (oh > 23 || om > 59) return undefined;
+    ms -= (m[8] === '+' ? 1 : -1) * (oh * 60 + om) * 60000;
+  }
+  return ms;
+}
+
+function newLimit(name: string, kind: Kind, scheme: Scheme): Limit {
+  return { name, kind, scheme, max: undefined, remaining: undefined, used: undefined, reset: undefined, windowMs: undefined };
+}
+
+const WINDOWS: ReadonlyArray<readonly [string, number]> = [
+  ['-second', 1000],
+  ['-minute', 60000],
+  ['-hour', 3600000],
+  ['-day', 86400000],
+];
+
+/** Maps a bucket name to a Kind. @internal */
+export function kindOf(name: string): Kind {
+  let n = name.replaceAll('_', '-').toLowerCase();
+  for (const [suffix] of WINDOWS) {
+    if (n.endsWith(suffix)) {
+      n = n.slice(0, -suffix.length);
+      break;
+    }
+  }
+  if (n.endsWith('input-tokens')) return 'input_tokens';
+  if (n.endsWith('output-tokens')) return 'output_tokens';
+  if (n.includes('tokens')) return 'tokens';
+  if (n === 'concurrent-requests') return 'concurrent_requests';
+  if (n === 'requests' || n === 'req' || n.endsWith('-requests') || n.endsWith('-req')) return 'requests';
+  return n.replaceAll('-', '_');
+}
+
+// Infers the window from names such as "tokens-minute" (Mistral).
+function windowOf(name: string): number | undefined {
+  for (const [suffix, ms] of WINDOWS) if (name.endsWith(suffix)) return ms;
+  return undefined;
+}
+
+type Field = 'limit' | 'remaining' | 'reset';
+type Triple = Partial<Record<Field, string>>;
+const isField = (f: string): f is Field => f === 'limit' || f === 'remaining' || f === 'reset';
+
+function group(groups: Map<string, Triple>, name: string, field: Field, v: string) {
+  let g = groups.get(name);
+  if (!g) groups.set(name, (g = {}));
+  g[field] = v;
+}
+
+function buildLimits(groups: Map<string, Triple>, scheme: Scheme, nowMs: number): Limit[] {
+  const out: Limit[] = [];
+  for (const [name, g] of groups) {
+    const l = newLimit(name, kindOf(name), scheme);
+    l.windowMs = windowOf(name);
+    if (g.limit !== undefined) l.max = parseCount(g.limit);
+    if (g.remaining !== undefined) l.remaining = parseCount(g.remaining);
+    if (g.reset !== undefined) {
+      const t = parseReset(g.reset, nowMs);
+      if (t !== undefined) l.reset = toDate(t);
+    }
+    if (l.max === undefined && l.remaining === undefined && !l.reset) continue;
+    out.push(l);
+  }
+  return out;
+}
+
+// x-ratelimit-{limit,remaining,reset}-{name}.
+//
+// OpenAI:  https://developers.openai.com/api/docs/guides/rate-limits
+// Azure:   https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/quota
+// Groq:    https://console.groq.com/docs/rate-limits
+// Mistral: https://docs.mistral.ai/resources/known-limitations
+function parseSuffixed(vals: Map<string, string>, nowMs: number): Limit[] {
+  const groups = new Map<string, Triple>();
+  for (const [k, v] of vals) {
+    if (!k.startsWith('x-ratelimit-')) continue;
+    const rest = k.slice('x-ratelimit-'.length);
+    const i = rest.indexOf('-');
+    if (i < 0) continue;
+    const field = rest.slice(0, i);
+    const name = rest.slice(i + 1);
+    if (name === '' || !isField(field)) continue;
+    if (field === 'reset' && name === 'after') continue; // x-ratelimit-reset-after, see parseXRateLimit
+    group(groups, name, field, v);
+  }
+  return buildLimits(groups, 'openai', nowMs);
+}
+
+// anthropic-ratelimit-{name}-{limit,remaining,reset} and the
+// anthropic-priority-* / anthropic-fast-* families. Resets are RFC 3339. The
+// anthropic-ratelimit-unified-* headers are skipped: they are not part of the
+// documented API.
+//
+// https://platform.claude.com/docs/en/api/rate-limits
+function parseAnthropic(vals: Map<string, string>, nowMs: number): Limit[] {
+  const groups = new Map<string, Triple>();
+  for (const [k, v] of vals) {
+    if (!k.startsWith('anthropic-')) continue;
+    const rest = k.slice('anthropic-'.length);
+    const i = rest.lastIndexOf('-');
+    if (i <= 0) continue;
+    const field = rest.slice(i + 1);
+    let name = rest.slice(0, i);
+    if (!isField(field)) continue;
+    if (name.startsWith('ratelimit-')) name = name.slice('ratelimit-'.length);
+    if (name === '' || name === 'ratelimit' || name.startsWith('unified')) continue;
+    group(groups, name, field, v);
+  }
+  return buildLimits(groups, 'anthropic', nowMs);
+}
+
+// The unsuffixed x-ratelimit-* family.
+//
+// GitHub:     https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api
+// OpenRouter: https://openrouter.ai/docs/api-reference/limits
+//
+// GitHub sends reset as Unix seconds, OpenRouter as Unix milliseconds; the size
+// heuristic in parseReset tells them apart. x-ratelimit-reset-after, if sent,
+// is seconds from now and takes precedence.
+function parseXRateLimit(vals: Map<string, string>, nowMs: number): Limit[] {
+  const lim = vals.get('x-ratelimit-limit');
+  const rem = vals.get('x-ratelimit-remaining');
+  const rst = vals.get('x-ratelimit-reset');
+  const after = vals.get('x-ratelimit-reset-after');
+  const used = vals.get('x-ratelimit-used');
+  if (lim === undefined && rem === undefined && rst === undefined && after === undefined && used === undefined) return [];
+  const l = newLimit(vals.get('x-ratelimit-resource') || 'default', 'requests', 'x-ratelimit');
+  if (lim !== undefined) l.max = parseCount(lim);
+  if (rem !== undefined) l.remaining = parseCount(rem);
+  if (used !== undefined) l.used = parseCount(used);
+  if (after !== undefined) {
+    const s = parsePlainFloat(after);
+    if (s !== undefined) l.reset = toDate(nowMs + s * 1000);
+  }
+  if (!l.reset && rst !== undefined) {
+    const t = parseReset(rst, nowMs);
+    if (t !== undefined) l.reset = toDate(t);
+  }
+  if (l.max === undefined && l.remaining === undefined && l.used === undefined && !l.reset) return [];
+  return [l];
+}
+
+function firstToken(v: string): string {
+  const i = v.search(/[,;]/);
+  return (i >= 0 ? v.slice(0, i) : v).trim();
+}
+
+const secondsToMs = (s: number) => (s * 1000 <= Number.MAX_SAFE_INTEGER ? s * 1000 : undefined);
+
+// RateLimit-Limit, RateLimit-Remaining and RateLimit-Reset from drafts 00 to
+// 06. Reset is delta-seconds by spec, but the size heuristic is applied
+// because some servers send a timestamp. RateLimit-Limit may carry quota
+// policies ("100, 100;w=60"); the first value is the limit and a matching w
+// parameter gives the window.
+//
+// https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-ratelimit-headers-06
+function parseIETFLegacy(vals: Map<string, string>, nowMs: number): Limit[] {
+  const lim = vals.get('ratelimit-limit');
+  const rem = vals.get('ratelimit-remaining');
+  const rst = vals.get('ratelimit-reset');
+  if (lim === undefined && rem === undefined && rst === undefined) return [];
+  const l = newLimit('default', 'requests', 'ietf-legacy');
+  if (lim !== undefined) {
+    l.max = parseCount(firstToken(lim));
+    if (l.max !== undefined) {
+      outer: for (const item of lim.split(',')) {
+        const parts = item.split(';');
+        if (parseCount(parts[0]!) !== l.max) continue;
+        for (const p of parts.slice(1)) {
+          const eq = p.indexOf('=');
+          if (eq < 0 || p.slice(0, eq).trim() !== 'w') continue;
+          const s = parseCount(p.slice(eq + 1));
+          if (s !== undefined && s > 0) {
+            l.windowMs = secondsToMs(s);
+            if (l.windowMs !== undefined) break outer;
+          }
+        }
+      }
+    }
+  }
+  if (rem !== undefined) l.remaining = parseCount(firstToken(rem));
+  if (rst !== undefined) {
+    const t = parseReset(firstToken(rst), nowMs);
+    if (t !== undefined) l.reset = toDate(t);
+  }
+  if (l.max === undefined && l.remaining === undefined && !l.reset) return [];
+  return [l];
+}
+
+// The structured RateLimit and RateLimit-Policy fields.
+//
+// Draft 12 uses a (available) and w (effective window) on RateLimit. Drafts 08
+// to 11 used r and t for the same things, and Cloudflare's API still sends
+// those, so both are read. Policies and limits are joined by case-insensitive
+// identifier. Per the draft, a field that fails structured field parsing is
+// ignored as a whole.
+//
+// https://www.ietf.org/archive/id/draft-ietf-httpapi-ratelimit-headers-12.html
+// https://developers.cloudflare.com/fundamentals/api/reference/limits/
+function parseIETF(rl: string[], rlp: string[], nowMs: number): Limit[] {
+  if (rl.length === 0 && rlp.length === 0) return [];
+  const byName = new Map<string, Limit>();
+  const get = (id: string) => {
+    const key = id.toLowerCase();
+    let l = byName.get(key);
+    if (!l) byName.set(key, (l = newLimit(id, 'requests', 'ietf')));
+    return l;
+  };
+
+  for (const it of parseSFList(rlp.join(', ')) ?? []) {
+    const q = intParam(it, 'q');
+    if (q === undefined || it.value === '') continue; // q is required
+    const l = get(it.value);
+    l.max = q;
+    // qu is a String in draft 12, but a Token is accepted too on purpose:
+    // some servers send qu=requests unquoted.
+    const qu = strParam(it, 'qu');
+    if (qu) l.kind = kindOf(qu);
+    const w = intParam(it, 'w');
+    if (w !== undefined && w > 0) l.windowMs = secondsToMs(w);
+  }
+  for (const it of parseSFList(rl.join(', ')) ?? []) {
+    const a = intParam(it, 'a') ?? intParam(it, 'r');
+    if (a === undefined || it.value === '') continue;
+    const l = get(it.value);
+    l.remaining = a;
+    const w = intParam(it, 'w') ?? intParam(it, 't');
+    if (w !== undefined) {
+      const ms = secondsToMs(w);
+      if (ms !== undefined) l.reset = toDate(nowMs + ms);
+    }
+  }
+  return [...byName.values()];
+}

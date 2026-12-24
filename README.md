@@ -1,0 +1,127 @@
+# ratehdr
+
+[![npm](https://img.shields.io/npm/v/ratehdr)](https://www.npmjs.com/package/ratehdr)
+[![CI](https://github.com/happyx94/ratehdr-js/actions/workflows/ci.yml/badge.svg)](https://github.com/happyx94/ratehdr-js/actions/workflows/ci.yml)
+
+Parse rate limit headers (Retry-After, IETF RateLimit, OpenAI, Anthropic, GitHub) and retry fetch on 429.
+
+Every API spells its limits differently: OpenAI sends `6m0s`, Anthropic sends an RFC 3339 time,
+GitHub sends Unix seconds, OpenRouter sends Unix milliseconds, Cloudflare sends an IETF structured field.
+This package reads all of them into one shape, and wraps `fetch` so it waits the right amount of time
+on 429 and 503. No dependencies. Works in Node 18+, Deno, Bun, browsers and workers.
+
+TypeScript port of the Go package [ratehdr](https://github.com/happyx94/ratehdr), with the same parsing rules and test cases.
+The retry API is shaped for fetch, so a few things differ (see Notes).
+
+```
+npm install ratehdr
+```
+
+## Parse
+
+```ts
+import { parse } from 'ratehdr';
+
+const res = await fetch(url);
+const info = parse(res.headers);
+
+for (const l of info.limits) {
+  console.log(l.scheme, l.name, `${l.remaining} of ${l.max} left, resets ${l.reset?.toISOString()}`);
+}
+
+const tok = info.find('tokens');
+if (tok?.remaining !== undefined && tok.remaining < 1000) {
+  // slow down before the server makes you
+}
+
+const wait = info.waitFor();
+if (wait !== undefined) console.log(`safe to retry in ${wait} ms`);
+```
+
+`parse` takes fetch `Headers`, a plain object (Node's `IncomingHttpHeaders`, axios, got), a `Map` or a
+list of `[name, value]` pairs. An optional second argument is the time the response arrived, as a
+`Date` or epoch milliseconds; relative values are resolved against it.
+
+Each `Limit` has `name`, `kind` (`requests`, `tokens`, `input_tokens`, `output_tokens`,
+`concurrent_requests`, or the raw unit), `scheme`, `max`, `remaining`, `used`, `reset` (a `Date`) and
+`windowMs`. Fields the server did not send are `undefined`. Limits are sorted by scheme, then name.
+
+`waitFor()` uses `Retry-After` when present, otherwise the latest reset among limits with nothing
+remaining. It returns `undefined` when the headers do not say, so you can fall back to your own backoff.
+`waitForRetry()` is for a response that was already a 429 or 503: if `waitFor()` has no answer it uses
+the earliest future reset of any limit, since OpenAI often rejects without showing an empty bucket.
+Both return milliseconds.
+
+## Retry
+
+```ts
+import { withRetry } from 'ratehdr';
+
+const fetchRetry = withRetry(fetch, {
+  maxRetries: 3,      // default 2; 0 disables
+  maxWaitMs: 30_000,  // longer server waits are returned to you, not slept
+  onWait: ({ response, retry, waitMs }) => console.log(`${response.status}: retry ${retry} in ${waitMs} ms`),
+});
+
+const res = await fetchRetry('https://api.example.com/v1/things', { method: 'POST', body: JSON.stringify(data) });
+```
+
+- Retries 429 and 503 by default. Pass `retryOn` to change that (for example GitHub's 403 with
+  `x-ratelimit-remaining: 0`).
+- Waits what the headers say (`waitForRetry`), plus up to 10% jitter (at most 1s). If `Retry-After`
+  or an empty bucket asks for more than `maxWaitMs`, the response is returned. A wait guessed from the
+  earliest reset is capped at `maxWaitMs` instead.
+- With no usable header, or a wait of zero, it backs off exponentially from 500ms, capped at 30s and
+  at `maxWaitMs`, with jitter.
+- Retries any request whose body can be sent again, POST included: no body, a string, `Blob`,
+  `ArrayBuffer`, typed array, `FormData` or `URLSearchParams`, or a `Request` (cloned before each try).
+  A `ReadableStream` body is sent once. If a duplicate POST would be a problem, send an idempotency
+  key, narrow `retryOn`, or set `maxRetries: 0`.
+- Aborting the request's `signal` (or `AbortSignal.timeout(...)`) also cancels a pending wait.
+- Network errors are thrown as is.
+- `withRetry()` with no fetch argument calls `globalThis.fetch` at request time.
+
+## Supported headers
+
+| Scheme | Headers | Reset format | Docs |
+| --- | --- | --- | --- |
+| `retry-after` | `Retry-After`, `retry-after-ms` | seconds, HTTP-date, ms | [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110#section-10.2.3), [Azure OpenAI](https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/quota) |
+| `ietf` | `RateLimit`, `RateLimit-Policy` | seconds | [draft 12](https://www.ietf.org/archive/id/draft-ietf-httpapi-ratelimit-headers-12.html), [Cloudflare](https://developers.cloudflare.com/fundamentals/api/reference/limits/) |
+| `ietf-legacy` | `RateLimit-Limit`, `-Remaining`, `-Reset` | seconds | [draft 06](https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-ratelimit-headers-06) |
+| `openai` | `x-ratelimit-{limit,remaining,reset}-{name}` | `1s`, `6m0s`, `20ms`, or seconds | [OpenAI](https://developers.openai.com/api/docs/guides/rate-limits), [Azure OpenAI](https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/quota), [Groq](https://console.groq.com/docs/rate-limits), [Mistral](https://docs.mistral.ai/resources/known-limitations) |
+| `anthropic` | `anthropic-ratelimit-{name}-{limit,remaining,reset}`, `anthropic-priority-*`, `anthropic-fast-*` | RFC 3339 | [Anthropic](https://platform.claude.com/docs/en/api/rate-limits) |
+| `x-ratelimit` | `x-ratelimit-{limit,remaining,used,reset,resource}` | Unix s or ms | [GitHub](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api), [OpenRouter](https://openrouter.ai/docs/api-reference/limits) |
+
+`info.sources` lists every scheme that matched, since one response often carries several
+(`Retry-After` plus `x-ratelimit-*`).
+
+### Notes
+
+- **Reset values without a unit.** A bare number is read by size: 1e12 and up is Unix milliseconds,
+  1e9 and up is Unix seconds, anything smaller is seconds from now. 1e9 seconds is September 2001 and
+  1e9 seconds from now is the year 2058, so real values do not overlap. Values above 1e14 (Unix ms for
+  the year 5138) are dropped, since they are likely microseconds or nanoseconds. Duration strings,
+  RFC 3339 and HTTP-dates are accepted in any reset header.
+- **Huge waits.** A `Retry-After` too large to represent is clamped to `Number.MAX_SAFE_INTEGER` ms,
+  so `withRetry` returns the response instead of retrying.
+- **IETF draft versions.** Draft 12 renamed the `RateLimit` parameters `r`/`t` to `a`/`w`. Both are
+  read, because Cloudflare still sends `r`/`t`. Per the draft, a field that is not a valid structured
+  field is ignored as a whole.
+- **Mistral** OCR puts the window in the header name (`x-ratelimit-limit-ocr-pages-minute`) and sends
+  no reset. `windowMs` is set; `reset` stays undefined.
+- **Groq** `-requests` headers count per day and `-tokens` per minute, but the headers do not say so.
+- **Anthropic** rounds token `remaining` to the nearest thousand, so 0 does not always mean empty.
+  The undocumented `anthropic-ratelimit-unified-*` headers are skipped.
+- **Clock skew.** Absolute resets (Anthropic, GitHub, OpenRouter) are compared with your clock. If
+  your clock is off, so is the wait.
+- **Browsers** only expose headers the server lists in `Access-Control-Expose-Headers` on
+  cross-origin responses.
+- **Differences from the Go package.** Times are epoch ms and `Date`s, durations are ms, missing
+  numbers are `undefined` instead of -1, and counts above 2^53 are dropped. `maxRetries: 0` disables
+  retries. There is no context deadline; use an `AbortSignal` instead. HTTP-dates must end in `GMT`.
+- Header names are matched case-insensitively. fetch `Headers` joins repeated fields with `, `, which
+  is fine for `RateLimit` but means a repeated numeric header is skipped.
+
+## License
+
+Apache 2.0. Copyright 2026 happyx94.
