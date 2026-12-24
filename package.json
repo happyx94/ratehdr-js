@@ -1,6 +1,6 @@
 {
   "name": "ratehdr",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Parse rate limit headers (Retry-After, IETF RateLimit, OpenAI, Anthropic, GitHub) and retry fetch on 429. Zero dependencies.",
   "keywords": [
     "rate-limit",

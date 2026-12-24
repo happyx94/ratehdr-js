@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+No code changes. Published from GitHub Actions with npm provenance.
+
 ## 0.1.0
 
 First release. Port of the Go package github.com/happyx94/ratehdr v0.1.x.
