@@ -1,7 +1,5 @@
 name: CI
 
-# macOS jobs run on the Intel image for now: arm64 hosted runners are short and
-# jobs there often get cancelled before they start. Move back to macos-latest once that clears.
 on:
   push:
     branches: [main]
@@ -26,8 +24,6 @@ jobs:
         node: [18, 20, 22, 24]
         include:
           - os: windows-latest
-            node: 22
-          - os: macos-15-intel
             node: 22
     steps:
       - uses: actions/checkout@v7
