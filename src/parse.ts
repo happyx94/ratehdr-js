@@ -287,7 +287,7 @@ function parseRetryAfter(vals: Map<string, string>, nowMs: number): number | und
   if (v === undefined) return undefined;
   const s = parsePlainFloat(v);
   if (s !== undefined) return clampMs(s * 1000);
-  const t = parseHTTPDate(v);
+  const t = parseHTTPDate(v, nowMs);
   if (t !== undefined) return clampMs(t - nowMs);
   return undefined;
 }
@@ -337,7 +337,7 @@ export function parseReset(raw: string, nowMs: number): number | undefined {
     if (f >= EPOCH_SECONDS_MIN) return f * 1000;
     return nowMs + f * 1000;
   }
-  const t = parseRFC3339(v) ?? parseHTTPDate(v);
+  const t = parseRFC3339(v) ?? parseHTTPDate(v, nowMs);
   if (t !== undefined) return t;
   const d = parseDuration(v);
   return d === undefined ? undefined : nowMs + d;
@@ -369,10 +369,10 @@ const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', '
 
 function utc(y: number, mo: number, d: number, h: number, mi: number, s: number): number | undefined {
   if (mo < 0 || h > 23 || mi > 59 || s > 59) return undefined;
-  const t = Date.UTC(y, mo, d, h, mi, s);
-  const dt = new Date(t);
-  // Date.UTC maps years 0-99 to 1900-1999; undo that.
-  if (y < 100) dt.setUTCFullYear(y);
+  // Date.UTC maps years 0-99 to 1900-1999, so build in 2000 (a leap year)
+  // and set the real year after; an invalid day then rolls over and fails.
+  const dt = new Date(Date.UTC(2000, mo, d, h, mi, s));
+  dt.setUTCFullYear(y);
   if (dt.getUTCDate() !== d || dt.getUTCMonth() !== mo) return undefined;
   return dt.getTime();
 }
@@ -385,19 +385,50 @@ const ASCTIME = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) ([A-Z][a-z]{2}) ([ \d]\d) (\d{
 /**
  * Parses the three HTTP-date formats of RFC 9110 section 5.6.7 into epoch
  * milliseconds. Stricter than Date.parse on purpose.
+ *
+ * RFC 850 dates have a two-digit year. RFC 9110 says to read it as the
+ * nearest matching year that is not more than 50 years after nowMs, so on
+ * 2026-12-22, 22-Dec-76 is 2076 but 01-Jan-77 is 1977.
  * @internal
  */
-export function parseHTTPDate(v: string): number | undefined {
+export function parseHTTPDate(v: string, nowMs: number): number | undefined {
   let m = IMF.exec(v);
   if (m) return utc(+m[3]!, MONTHS.indexOf(m[2]!), +m[1]!, +m[4]!, +m[5]!, +m[6]!);
   m = RFC850.exec(v);
-  if (m) {
-    const yy = +m[3]!;
-    return utc(yy >= 69 ? 1900 + yy : 2000 + yy, MONTHS.indexOf(m[2]!), +m[1]!, +m[4]!, +m[5]!, +m[6]!);
-  }
+  if (m) return rfc850(+m[3]!, MONTHS.indexOf(m[2]!), +m[1]!, +m[4]!, +m[5]!, +m[6]!, nowMs);
   m = ASCTIME.exec(v);
   if (m) return utc(+m[6]!, MONTHS.indexOf(m[1]!), +m[2]!.trim(), +m[3]!, +m[4]!, +m[5]!);
   return undefined;
+}
+
+// The window (now - 50 years, now + 50 years] holds exactly one year with
+// these last two digits; undefined if that year has no such date (29 Feb) or
+// now is too close to the ends of the Date range.
+function rfc850(yy: number, mo: number, d: number, h: number, mi: number, s: number, nowMs: number): number | undefined {
+  const low = addYears(nowMs, -50);
+  const high = addYears(nowMs, 50);
+  if (low === undefined || high === undefined) return undefined;
+  const ny = new Date(nowMs).getUTCFullYear();
+  const base = ny - (((ny % 100) + 100) % 100) + yy;
+  for (const y of [base, base - 100, base + 100]) {
+    const t = utc(y, mo, d, h, mi, s);
+    if (t !== undefined && t > low && t <= high) return t;
+  }
+  return undefined;
+}
+
+// Adds n years in UTC, moving 29 Feb to 28 Feb in a non-leap year.
+function addYears(ms: number, n: number): number | undefined {
+  const now = new Date(ms);
+  if (Number.isNaN(now.getTime())) return undefined;
+  const y = now.getUTCFullYear() + n;
+  const mo = now.getUTCMonth();
+  let d = now.getUTCDate();
+  if (mo === 1 && d === 29 && !(y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0))) d = 28;
+  // 2000 is a leap year, so any day of mo is valid before the year is set.
+  const dt = new Date(Date.UTC(2000, mo, d, now.getUTCHours(), now.getUTCMinutes(), now.getUTCSeconds(), now.getUTCMilliseconds()));
+  const t = dt.setUTCFullYear(y);
+  return Number.isNaN(t) ? undefined : t;
 }
 
 const RFC3339 = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d+)?(?:Z|([+-])(\d{2}):(\d{2}))$/;

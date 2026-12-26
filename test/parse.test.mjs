@@ -299,11 +299,56 @@ test('go durations', () => {
 });
 
 test('http dates', () => {
-  assert.equal(parseHTTPDate('Sun, 06 Nov 1994 08:49:37 GMT'), Date.UTC(1994, 10, 6, 8, 49, 37));
-  assert.equal(parseHTTPDate('Sunday, 06-Nov-94 08:49:37 GMT'), Date.UTC(1994, 10, 6, 8, 49, 37));
-  assert.equal(parseHTTPDate('Sun Nov  6 08:49:37 1994'), Date.UTC(1994, 10, 6, 8, 49, 37));
-  assert.equal(parseHTTPDate('Sun, 06 Nov 1994 08:49:37 UTC'), undefined);
-  assert.equal(parseHTTPDate('Sun, 06 Foo 1994 08:49:37 GMT'), undefined);
+  assert.equal(parseHTTPDate('Sun, 06 Nov 1994 08:49:37 GMT', now), Date.UTC(1994, 10, 6, 8, 49, 37));
+  assert.equal(parseHTTPDate('Sunday, 06-Nov-94 08:49:37 GMT', now), Date.UTC(1994, 10, 6, 8, 49, 37));
+  assert.equal(parseHTTPDate('Sun Nov  6 08:49:37 1994', now), Date.UTC(1994, 10, 6, 8, 49, 37));
+  assert.equal(parseHTTPDate('Sun, 06 Nov 1994 08:49:37 UTC', now), undefined);
+  assert.equal(parseHTTPDate('Sun, 06 Foo 1994 08:49:37 GMT', now), undefined);
+});
+
+test('rfc 850 two-digit years follow RFC 9110', () => {
+  const at = (iso) => Date.parse(iso);
+  const cases = [
+    ['Tuesday, 22-Dec-26 02:16:00 GMT', at('2026-12-22T02:16:00Z')],
+    ['Sunday, 06-Nov-94 08:49:37 GMT', at('1994-11-06T08:49:37Z')],
+    ['Friday, 01-Jan-27 00:00:00 GMT', at('2027-01-01T00:00:00Z')],
+    ['Monday, 01-Jan-70 00:00:00 GMT', at('2070-01-01T00:00:00Z')], // the old 1969 pivot said 1970
+    ['Tuesday, 22-Dec-76 02:15:00 GMT', at('2076-12-22T02:15:00Z')], // exactly 50 years ahead
+    ['Tuesday, 22-Dec-76 02:15:01 GMT', at('1976-12-22T02:15:01Z')], // one second past that
+    ['Saturday, 01-Jan-77 00:00:00 GMT', at('1977-01-01T00:00:00Z')],
+    ['Monday, 29-Feb-00 00:00:00 GMT', at('2000-02-29T00:00:00Z')],
+    ['Monday, 30-Feb-00 00:00:00 GMT', undefined],
+  ];
+  for (const [input, want] of cases) assert.equal(parseHTTPDate(input, now), want, input);
+
+  // Across a century: in 2099, "01" is 2101 and "50" is 2050.
+  const late = at('2099-06-01T00:00:00Z');
+  assert.equal(parseHTTPDate('Saturday, 01-Jan-01 00:00:00 GMT', late), at('2101-01-01T00:00:00Z'));
+  assert.equal(parseHTTPDate('Saturday, 01-Jan-50 00:00:00 GMT', late), at('2050-01-01T00:00:00Z'));
+  // 2048 is more than 50 years back, so "48" is 2148.
+  assert.equal(parseHTTPDate('Saturday, 29-Feb-48 00:00:00 GMT', late), at('2148-02-29T00:00:00Z'));
+  // The other two forms keep their four-digit year whatever now is.
+  assert.equal(parseHTTPDate('Sun, 06 Nov 1994 08:49:37 GMT', late), at('1994-11-06T08:49:37Z'));
+  assert.equal(parseHTTPDate('Sun Nov  6 08:49:37 1994', late), at('1994-11-06T08:49:37Z'));
+});
+
+test('rfc 850 around leap days and out-of-range now', () => {
+  const leap = Date.parse('2028-02-29T12:00:00Z');
+  assert.equal(parseHTTPDate('Tuesday, 29-Feb-78 12:00:00 GMT', leap), undefined); // 2078 has no 29 Feb
+  assert.equal(parseHTTPDate('Monday, 28-Feb-78 12:00:00 GMT', leap), Date.parse('2078-02-28T12:00:00Z'));
+  // Year 0 is a leap year; Date.UTC alone would read it as 1900.
+  const year10 = Date.UTC(2000, 0, 1) + (10 - 2000) * 365.2425 * 86400e3;
+  assert.equal(parseHTTPDate('Tuesday, 29-Feb-00 00:00:00 GMT', year10), new Date(Date.UTC(2000, 1, 29)).setUTCFullYear(0));
+  // A now outside the Date range skips the date instead of throwing.
+  for (const bad of [8.64e15, -8.64e15, NaN, Infinity]) {
+    assert.equal(parseHTTPDate('Sunday, 06-Nov-94 08:49:37 GMT', bad), undefined, String(bad));
+  }
+});
+
+test('rfc 850 dates use now in retry-after and reset headers', () => {
+  const info = parse(hdr('Retry-After', 'Tuesday, 22-Dec-26 02:15:30 GMT'), now);
+  assert.equal(info.retryAfterMs, 30 * S);
+  assert.equal(parseReset('Wednesday, 01-Jan-70 00:00:00 GMT', now), Date.parse('2070-01-01T00:00:00Z'));
 });
 
 test('retry-after', () => {
