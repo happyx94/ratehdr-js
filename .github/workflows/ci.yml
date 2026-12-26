@@ -1,5 +1,7 @@
 name: CI
 
+# macOS jobs run on the Intel image for now: arm64 hosted runners are short and
+# jobs there often get cancelled before they start. Move back to macos-latest once that clears.
 on:
   push:
     branches: [main]
@@ -8,10 +10,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   test:
     name: ${{ matrix.os }} / node ${{ matrix.node }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -20,7 +27,7 @@ jobs:
         include:
           - os: windows-latest
             node: 22
-          - os: macos-latest
+          - os: macos-15-intel
             node: 22
     steps:
       - uses: actions/checkout@v7
@@ -34,6 +41,7 @@ jobs:
 
   deno-bun:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -61,6 +69,7 @@ jobs:
 
   package:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
