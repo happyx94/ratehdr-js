@@ -57,6 +57,6 @@
     "prepack": "node scripts/build.mjs"
   },
   "devDependencies": {
-    "typescript": "~5.7.0"
+    "typescript": "~7.1.2"
   }
 }
