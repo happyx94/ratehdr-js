@@ -119,6 +119,10 @@ const res = await fetchRetry('https://api.example.com/v1/things', { method: 'POS
 - **Differences from the Go package.** Times are epoch ms and `Date`s, durations are ms, missing
   numbers are `undefined` instead of -1, and counts above 2^53 are dropped. `maxRetries: 0` disables
   retries. There is no context deadline; use an `AbortSignal` instead. HTTP-dates must end in `GMT`.
+- **Custom fetch.** `withRetry` takes any fetch-shaped function (undici, node-fetch, a test stub) and
+  returns the same type. The types only need `status`, `headers` and an optional `body` from the
+  response, so they compile without the DOM lib. The returned function is typed as the one you passed,
+  but extra properties on it (a mock's `.calls`, Bun's `fetch.preconnect`) are not copied over.
 - Header names are matched case-insensitively. fetch `Headers` joins repeated fields with `, `, which
   is fine for `RateLimit` but means a repeated numeric header is skipped.
 

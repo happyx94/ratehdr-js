@@ -8,4 +8,4 @@
 export { parse, RateLimitInfo, SCHEMES, MAX_WAIT_MS } from './parse.js';
 export type { Scheme, Kind, Limit, HeadersInput, HeaderValue } from './parse.js';
 export { withRetry, DEFAULT_MAX_RETRIES, DEFAULT_MAX_WAIT_MS } from './retry.js';
-export type { FetchLike, RetryOptions, WaitEvent } from './retry.js';
+export type { AnyFetch, FetchLike, ResponseLike, RetryOptions, WaitEvent } from './retry.js';

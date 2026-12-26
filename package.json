@@ -1,6 +1,6 @@
 {
   "name": "ratehdr",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Parse rate limit headers (Retry-After, IETF RateLimit, OpenAI, Anthropic, GitHub) and retry fetch on 429. Zero dependencies.",
   "keywords": [
     "rate-limit",
@@ -17,7 +17,7 @@
     "cloudflare"
   ],
   "license": "Apache-2.0",
-  "author": "Lu Labs",
+  "author": "happyx94",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/happyx94/ratehdr-js.git"
@@ -53,7 +53,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "test": "node scripts/test.mjs",
-    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p test/types/tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p test/types/tsconfig.json && tsc -p test/types/tsconfig.nodom.json && tsc -p test/types/tsconfig.loose.json",
     "prepack": "node scripts/build.mjs"
   },
   "devDependencies": {

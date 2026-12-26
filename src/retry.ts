@@ -1,24 +1,44 @@
-import { parse, retryWait } from './parse.js';
+import { parse, retryWait, type HeadersInput } from './parse.js';
 
-/** The fetch signature this package wraps. */
-export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+/**
+ * The parts of a fetch Response this package reads. Any fetch implementation's
+ * response fits, so the published types do not depend on the DOM lib.
+ */
+export interface ResponseLike {
+  readonly status: number;
+  readonly headers: HeadersInput;
+  readonly body?: { cancel(reason?: unknown): Promise<void> } | null;
+}
+
+/** Any function shaped like fetch. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export type AnyFetch = (input: any, init?: any) => Promise<ResponseLike>;
+
+/**
+ * The global fetch type when the environment has one (DOM lib, @types/node,
+ * Deno, Bun), otherwise a structural stand-in.
+ */
+export type FetchLike = typeof globalThis extends { fetch: infer F } ? F : AnyFetch;
+
+type ResponseOf<F> = F extends (...args: never[]) => Promise<infer R> ? R : ResponseLike;
+type InputOf<F> = F extends (input: infer I, ...rest: never[]) => unknown ? I : unknown;
 
 /** Passed to RetryOptions.onWait before each wait. */
-export interface WaitEvent {
+export interface WaitEvent<R = ResponseOf<FetchLike>, I = InputOf<FetchLike>> {
   /** The input the caller passed to fetch. */
-  input: RequestInfo | URL;
+  input: I;
   /**
    * The response being retried. Its body is unread here and is cancelled
    * once onWait returns, so start any read synchronously.
    */
-  response: Response;
+  response: R;
   /** Retry number, starting at 1. */
   retry: number;
   /** How long it will wait, in milliseconds. */
   waitMs: number;
 }
 
-export interface RetryOptions {
+export interface RetryOptions<R = ResponseOf<FetchLike>, I = InputOf<FetchLike>> {
   /** Retries after the first attempt. Default 2; 0 disables retries. */
   maxRetries?: number;
   /**
@@ -28,9 +48,9 @@ export interface RetryOptions {
    */
   maxWaitMs?: number;
   /** Decides whether a response should be retried. Default: status 429 or 503. */
-  retryOn?: (response: Response) => boolean;
+  retryOn?: (response: R) => boolean;
   /** Called before each wait. */
-  onWait?: (event: WaitEvent) => void;
+  onWait?: (event: WaitEvent<R, I>) => void;
 }
 
 export const DEFAULT_MAX_RETRIES = 2;
@@ -40,7 +60,7 @@ const MAX_DELAY_MS = 30_000;
 // setTimeout fires at once for delays above 2^31-1 ms.
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
-const defaultRetryOn = (r: Response) => r.status === 429 || r.status === 503;
+const defaultRetryOn = (r: ResponseLike) => r.status === 429 || r.status === 503;
 
 /**
  * Wraps fetch so that responses with status 429 or 503 are retried after the
@@ -55,16 +75,25 @@ const defaultRetryOn = (r: Response) => r.status === 429 || r.status === 503;
  *
  * Without a fetch argument it calls globalThis.fetch at request time.
  */
-export function withRetry(fetchFn?: FetchLike, options: RetryOptions = {}): FetchLike {
+export function withRetry(fetchFn?: undefined, options?: RetryOptions): FetchLike;
+/** Wraps the given fetch function. See the first overload. */
+export function withRetry<F extends AnyFetch>(fetchFn: F, options?: RetryOptions<ResponseOf<F>, InputOf<F>>): F;
+/** Wraps the given fetch function, or globalThis.fetch when it is undefined. */
+export function withRetry<F extends AnyFetch>(
+  fetchFn: F | undefined,
+  options?: RetryOptions<ResponseOf<F>, InputOf<F>>,
+): F | FetchLike;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function withRetry(fetchFn?: AnyFetch, options: RetryOptions<any, any> = {}): AnyFetch {
   const mr = options.maxRetries;
   const maxRetries = mr === undefined || Number.isNaN(mr) ? DEFAULT_MAX_RETRIES : Math.max(0, Math.floor(mr));
   const mw = options.maxWaitMs;
   const maxWait = Math.min(mw !== undefined && mw > 0 ? mw : DEFAULT_MAX_WAIT_MS, MAX_TIMER_MS);
   const retryOn = options.retryOn ?? defaultRetryOn;
   const onWait = options.onWait;
-  const doFetch: FetchLike = fetchFn ?? ((input, init) => globalThis.fetch(input, init));
+  const doFetch: AnyFetch = fetchFn ?? ((input, init) => globalThis.fetch(input, init) as Promise<ResponseLike>);
 
-  return async function fetchWithRetry(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  return async function fetchWithRetry(input: RequestInfo | URL, init?: RequestInit): Promise<ResponseLike> {
     const request = isRequest(input) ? input : undefined;
     const signal = init?.signal ?? request?.signal ?? undefined;
     const retries = replayable(init) ? maxRetries : 0;
@@ -130,7 +159,7 @@ function smallJitter(d: number): number {
 
 // Frees the connection. Not awaited: cancelling one branch of a cloned
 // (teed) body only settles once the other branch is cancelled too.
-function discard(res: Response): void {
+function discard(res: ResponseLike): void {
   try {
     res.body?.cancel().catch(() => {});
   } catch {

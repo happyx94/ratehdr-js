@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.2
+
+Type fixes only, no runtime changes.
+
+- The published types no longer need the DOM lib or `@types/node`. `withRetry(myFetch)` now returns
+  the type of the function you pass, and `retryOn`/`onWait` see that function's response type.
+  New exported types: `ResponseLike`, `AnyFetch`.
+- `new RateLimitInfo()` no longer type-checks, and the class can no longer be subclassed. Use `parse`.
+- package.json `author` now matches the license.
+
 ## 0.1.1
 
 No code changes. Published from GitHub Actions with npm provenance.

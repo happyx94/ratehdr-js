@@ -100,12 +100,18 @@ export class RateLimitInfo {
    */
   readonly retryAfterMs: number | undefined;
 
-  /** @internal */
-  constructor(at: Date, sources: readonly Scheme[], limits: readonly Limit[], retryAfterMs: number | undefined) {
+  // Private so only parse() can build one; create() is stripped from the
+  // published types.
+  private constructor(at: Date, sources: readonly Scheme[], limits: readonly Limit[], retryAfterMs: number | undefined) {
     this.at = at;
     this.sources = sources;
     this.limits = limits;
     this.retryAfterMs = retryAfterMs;
+  }
+
+  /** @internal */
+  static create(at: Date, sources: readonly Scheme[], limits: readonly Limit[], retryAfterMs: number | undefined): RateLimitInfo {
+    return new RateLimitInfo(at, sources, limits, retryAfterMs);
   }
 
   /** Reports whether scheme s matched. */
@@ -196,7 +202,7 @@ export function parse(headers: HeadersInput, now: Date | number = Date.now()): R
     if (s !== 0) return s;
     return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
   });
-  return new RateLimitInfo(
+  return RateLimitInfo.create(
     toDate(nowMs) ?? new Date(),
     Object.freeze(SCHEMES.filter((s) => sources.has(s))),
     Object.freeze(limits),
