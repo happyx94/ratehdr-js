@@ -1,0 +1,29 @@
+name: macOS
+
+# Hosted macOS runners are short, and GitHub cancels a job that gets no runner after
+# about 15 minutes, which fails the run. This starts macos.yml and waits for it,
+# trying again when no runner was found. A real macOS failure still fails here.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  macos:
+    name: macOS
+    runs-on: ubuntu-latest
+    timeout-minutes: 115
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Run macos.yml and wait
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash .github/scripts/macos-gate.sh macos.yml 3

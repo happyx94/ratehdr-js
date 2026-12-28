@@ -1,11 +1,15 @@
-name: macOS
+name: macOS run
+run-name: macOS run ${{ inputs.caller }}
 
-# Hosted macOS runners are short right now and jobs often get cancelled before they
-# start, which turns every push red. So macOS runs on release tags and by hand.
+# Started by macos-gate.yml, which waits for it and tries again when GitHub has no
+# macOS runner. Start that one by hand, not this, so a missing runner doesn't fail a run.
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
+    inputs:
+      caller:
+        description: Set by macos-gate.yml
+        required: false
+        default: manual
 
 permissions:
   contents: read
