@@ -478,7 +478,7 @@ test('duplicate spellings resolve the same way every time', () => {
 
 test('SCHEMES is frozen', () => {
   assert.ok(Object.isFrozen(SCHEMES));
-  assert.equal(SCHEMES.length, 6);
+  assert.equal(SCHEMES.length, 10);
 });
 
 test('resets a Date cannot hold are dropped, never Invalid Date', () => {

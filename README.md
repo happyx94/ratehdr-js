@@ -3,7 +3,8 @@
 [![npm](https://img.shields.io/npm/v/ratehdr)](https://www.npmjs.com/package/ratehdr)
 [![CI](https://github.com/happyx94/ratehdr-js/actions/workflows/ci.yml/badge.svg)](https://github.com/happyx94/ratehdr-js/actions/workflows/ci.yml)
 
-Parse rate limit headers (Retry-After, IETF RateLimit, OpenAI, Anthropic, GitHub) and retry fetch on 429.
+Parse rate limit headers (Retry-After, IETF RateLimit, OpenAI, Anthropic, GitHub, X, Linear, HubSpot,
+Shopify) and retry fetch on 429.
 
 Every API spells its limits differently: OpenAI sends `6m0s`, Anthropic sends an RFC 3339 time,
 GitHub sends Unix seconds, OpenRouter sends Unix milliseconds, Cloudflare sends an IETF structured field.
@@ -91,6 +92,10 @@ const res = await fetchRetry('https://api.example.com/v1/things', { method: 'POS
 | `openai` | `x-ratelimit-{limit,remaining,reset}-{name}` | `1s`, `6m0s`, `20ms`, or seconds | [OpenAI](https://developers.openai.com/api/docs/guides/rate-limits), [Azure OpenAI](https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/quota), [Groq](https://console.groq.com/docs/rate-limits), [Mistral](https://docs.mistral.ai/resources/known-limitations) |
 | `anthropic` | `anthropic-ratelimit-{name}-{limit,remaining,reset}`, `anthropic-priority-*`, `anthropic-fast-*` | RFC 3339 | [Anthropic](https://platform.claude.com/docs/en/api/rate-limits) |
 | `x-ratelimit` | `x-ratelimit-{limit,remaining,used,reset,resource}` | Unix s or ms | [GitHub](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api), [OpenRouter](https://openrouter.ai/docs/api-reference/limits) |
+| `x-ratelimit-named` | `x-ratelimit-{name}-{limit,remaining,reset}` | Unix ms (Linear), or by size | [Linear](https://linear.app/developers/rate-limiting) |
+| `x-rate-limit` | `x-rate-limit-{limit,remaining,reset}`, `x-app-limit-24hour-*`, `x-user-limit-24hour-*` | Unix s | [X](https://docs.x.com/x-api/fundamentals/rate-limits) |
+| `hubspot` | `X-HubSpot-RateLimit-{Max,Remaining,Interval-Milliseconds}`, `-Daily`, `-Daily-Remaining` | none | [HubSpot](https://developers.hubspot.com/docs/developer-tooling/platform/usage-guidelines) |
+| `shopify` | `X-Shopify-Shop-Api-Call-Limit` (`32/40`) | none | [Shopify](https://shopify.dev/docs/api/admin-rest/usage/rate-limits) |
 
 `info.sources` lists every scheme that matched, since one response often carries several
 (`Retry-After` plus `x-ratelimit-*`).
@@ -115,8 +120,20 @@ const res = await fetchRetry('https://api.example.com/v1/things', { method: 'POS
 - **Groq** `-requests` headers count per day and `-tokens` per minute, but the headers do not say so.
 - **Anthropic** rounds token `remaining` to the nearest thousand, so 0 does not always mean empty.
   The undocumented `anthropic-ratelimit-unified-*` headers are skipped.
-- **Clock skew.** Absolute resets (Anthropic, GitHub, OpenRouter) are compared with your clock. If
-  your clock is off, so is the wait.
+- **Linear** sends `requests`, `complexity` and, when one endpoint has its own limit,
+  `endpoint-requests` buckets. `X-RateLimit-Endpoint-Name` and `X-Complexity` are not read. Other
+  APIs that put the bucket name first are read the same way.
+- **X** gives the per-endpoint window (15 minutes on most endpoints) the name `default` and the posting caps `app-24hour` and
+  `user-24hour`. When the daily user cap is spent, `waitFor()` returns the time until it resets,
+  which can be hours; `withRetry` hands that response back instead of sleeping past `maxWaitMs`.
+- **HubSpot** sends no reset time. The rolling window is `interval` (its `windowMs` comes from
+  `-Interval-Milliseconds`) and the daily cap is `daily`, which resets at midnight in the account's
+  time zone. Search endpoints send none of these headers. On a 429 without `Retry-After`, `withRetry` falls back to backoff. The deprecated
+  `-Secondly` pair is skipped.
+- **Shopify** REST reports a leaky bucket as `used/size`. `used` and `max` come from it and
+  `remaining` is the difference. There is no reset time; the bucket drains at a rate set by the plan.
+- **Clock skew.** Absolute resets (Anthropic, GitHub, OpenRouter, Linear, X) are compared with your
+  clock. If your clock is off, so is the wait.
 - **Browsers** only expose headers the server lists in `Access-Control-Expose-Headers` on
   cross-origin responses.
 - **Differences from the Go package.** Times are epoch ms and `Date`s, durations are ms, missing

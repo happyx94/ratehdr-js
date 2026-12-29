@@ -201,3 +201,23 @@ test('a Request-like object from another implementation is cloned', async () => 
   assert.equal(seen.length, 2);
   assert.ok(seen.every((x) => x !== foreign));
 });
+
+test('an X daily cap spent for hours is returned, not slept on', async () => {
+  const sec = (ms) => String(Math.floor((Date.now() + ms) / 1000));
+  const f = fake(
+    res(429, {
+      'x-rate-limit-limit': '100',
+      'x-rate-limit-remaining': '99',
+      'x-rate-limit-reset': sec(15 * 60 * 1000),
+      'x-user-limit-24hour-limit': '100',
+      'x-user-limit-24hour-remaining': '0',
+      'x-user-limit-24hour-reset': sec(5 * 3600 * 1000),
+    }),
+    res(200),
+  );
+  const waits = [];
+  const r = await withRetry(f, { maxWaitMs: 30_000, onWait: (e) => waits.push(e) })('https://example.test/');
+  assert.equal(r.status, 429);
+  assert.equal(f.calls.length, 1);
+  assert.equal(waits.length, 0);
+});

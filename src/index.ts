@@ -1,7 +1,7 @@
 /**
  * Parse HTTP rate limit response headers (Retry-After, IETF RateLimit,
- * OpenAI, Anthropic, GitHub and friends) into one shape, and retry fetch on
- * 429 and 503 for as long as the server asks.
+ * OpenAI, Anthropic, GitHub, X, Linear, HubSpot, Shopify and friends) into
+ * one shape, and retry fetch on 429 and 503 for as long as the server asks.
  *
  * @packageDocumentation
  */

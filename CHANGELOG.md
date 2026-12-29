@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.0
+
+New header families, matching Go ratehdr v0.2.0. Additions only: limits that parsed before still parse the same way.
+
+- Linear: `x-ratelimit-{name}-{limit,remaining,reset}` with the bucket name first (`requests`,
+  `complexity`, `endpoint-requests`), resets in Unix milliseconds. New scheme `x-ratelimit-named`.
+  Other APIs that put the bucket name first are read the same way.
+- X API: `x-rate-limit-{limit,remaining,reset}` plus the 24-hour `x-app-limit-24hour-*` and
+  `x-user-limit-24hour-*` caps on posting endpoints. New scheme `x-rate-limit`.
+- HubSpot: `X-HubSpot-RateLimit-Max`, `-Remaining` and `-Interval-Milliseconds` as the `interval`
+  limit, `-Daily` and `-Daily-Remaining` as `daily`. New scheme `hubspot`.
+- Shopify REST: `X-Shopify-Shop-Api-Call-Limit` (`32/40`) with `used`, `max` and `remaining`. New
+  scheme `shopify`.
+- `Scheme` and `SCHEMES` gain the four new names. Code with an exhaustive `switch` over `Scheme`
+  needs the new cases.
+
 ## 0.1.3
 
 - RFC 850 dates (`Sunday, 06-Nov-94 08:49:37 GMT`) in `Retry-After` and reset headers now read the

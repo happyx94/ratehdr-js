@@ -9,8 +9,23 @@ import { intParam, parseSFList, strParam } from './sf.js';
  * - `openai`: x-ratelimit-{limit,remaining,reset}-{name}, also used by Azure OpenAI, Groq and Mistral.
  * - `anthropic`: anthropic-*-{limit,remaining,reset}.
  * - `x-ratelimit`: x-ratelimit-{limit,remaining,reset} without a suffix (GitHub, OpenRouter and others).
+ * - `x-ratelimit-named`: x-ratelimit-{name}-{limit,remaining,reset}, bucket name first (Linear).
+ * - `x-rate-limit`: x-rate-limit-{limit,remaining,reset} plus x-app-limit-24hour-* and
+ *   x-user-limit-24hour-* (X API).
+ * - `hubspot`: X-HubSpot-RateLimit-{Max,Remaining,Interval-Milliseconds,Daily,Daily-Remaining}.
+ * - `shopify`: X-Shopify-Shop-Api-Call-Limit ("32/40").
  */
-export type Scheme = 'retry-after' | 'ietf' | 'ietf-legacy' | 'openai' | 'anthropic' | 'x-ratelimit';
+export type Scheme =
+  | 'retry-after'
+  | 'ietf'
+  | 'ietf-legacy'
+  | 'openai'
+  | 'anthropic'
+  | 'x-ratelimit'
+  | 'x-ratelimit-named'
+  | 'x-rate-limit'
+  | 'hubspot'
+  | 'shopify';
 
 /** All schemes, in the order used for sorting. */
 export const SCHEMES: readonly Scheme[] = Object.freeze([
@@ -20,6 +35,10 @@ export const SCHEMES: readonly Scheme[] = Object.freeze([
   'openai',
   'anthropic',
   'x-ratelimit',
+  'x-ratelimit-named',
+  'x-rate-limit',
+  'hubspot',
+  'shopify',
 ] as const);
 
 /**
@@ -195,6 +214,10 @@ export function parse(headers: HeadersInput, now: Date | number = Date.now()): R
     ...parseSuffixed(vals, nowMs),
     ...parseAnthropic(vals, nowMs),
     ...parseXRateLimit(vals, nowMs),
+    ...parseNamed(vals, nowMs),
+    ...parseDashed(vals, nowMs),
+    ...parseHubSpot(vals),
+    ...parseShopify(vals),
   ];
   for (const l of limits) sources.add(l.scheme);
   limits.sort((a, b) => {
@@ -583,6 +606,114 @@ function parseXRateLimit(vals: Map<string, string>, nowMs: number): Limit[] {
     if (t !== undefined) l.reset = toDate(t);
   }
   if (l.max === undefined && l.remaining === undefined && l.used === undefined && !l.reset) return [];
+  return [l];
+}
+
+// x-ratelimit-{name}-{limit,remaining,reset}, with the bucket name before the
+// field. Linear sends requests, complexity and endpoint-requests buckets this
+// way, with resets in Unix milliseconds. Keys whose first part is limit,
+// remaining, reset or used belong to the OpenAI form or the unsuffixed family
+// and are left to those parsers (this also keeps Mistral's
+// x-ratelimit-limit-ocr-pages-minute out). Other APIs that put the bucket name
+// first are read the same way; resets go through the usual size heuristic.
+//
+// https://linear.app/developers/rate-limiting
+function parseNamed(vals: Map<string, string>, nowMs: number): Limit[] {
+  const groups = new Map<string, Triple>();
+  for (const [k, v] of vals) {
+    if (!k.startsWith('x-ratelimit-')) continue;
+    const rest = k.slice('x-ratelimit-'.length);
+    const i = rest.lastIndexOf('-');
+    if (i <= 0) continue;
+    const name = rest.slice(0, i);
+    const field = rest.slice(i + 1);
+    if (!isField(field)) continue;
+    const first = name.split('-', 1)[0];
+    if (first === 'limit' || first === 'remaining' || first === 'reset' || first === 'used') continue;
+    if (name === 'over') continue; // x-ratelimit-over-limit: yes (Fireworks), a flag, not a bucket
+    group(groups, name, field, v);
+  }
+  return buildLimits(groups, 'x-ratelimit-named', nowMs);
+}
+
+// x-rate-limit-{limit,remaining,reset} and the X API's 24-hour families
+// x-app-limit-24hour-* and x-user-limit-24hour-*. X sends Unix seconds.
+//
+// https://docs.x.com/x-api/fundamentals/rate-limits
+const DASHED: ReadonlyArray<readonly [prefix: string, name: string, windowMs: number | undefined]> = [
+  ['x-rate-limit-', 'default', undefined],
+  ['x-app-limit-24hour-', 'app-24hour', 86400000],
+  ['x-user-limit-24hour-', 'user-24hour', 86400000],
+];
+
+function parseDashed(vals: Map<string, string>, nowMs: number): Limit[] {
+  const out: Limit[] = [];
+  for (const [prefix, name, windowMs] of DASHED) {
+    const lim = vals.get(prefix + 'limit');
+    const rem = vals.get(prefix + 'remaining');
+    const rst = vals.get(prefix + 'reset');
+    if (lim === undefined && rem === undefined && rst === undefined) continue;
+    const l = newLimit(name, 'requests', 'x-rate-limit');
+    l.windowMs = windowMs;
+    if (lim !== undefined) l.max = parseCount(lim);
+    if (rem !== undefined) l.remaining = parseCount(rem);
+    if (rst !== undefined) {
+      const t = parseReset(rst, nowMs);
+      if (t !== undefined) l.reset = toDate(t);
+    }
+    if (l.max === undefined && l.remaining === undefined && !l.reset) continue;
+    out.push(l);
+  }
+  return out;
+}
+
+// HubSpot. The rolling window (max, remaining, interval-milliseconds) is the
+// "interval" limit and the daily pair is "daily". HubSpot sends no reset time,
+// so reset stays undefined. The deprecated -secondly pair is skipped.
+//
+// https://developers.hubspot.com/docs/developer-tooling/platform/usage-guidelines
+function parseHubSpot(vals: Map<string, string>): Limit[] {
+  const p = 'x-hubspot-ratelimit-';
+  const out: Limit[] = [];
+  const max = vals.get(p + 'max');
+  const rem = vals.get(p + 'remaining');
+  if (max !== undefined || rem !== undefined) {
+    const l = newLimit('interval', 'requests', 'hubspot');
+    if (max !== undefined) l.max = parseCount(max);
+    if (rem !== undefined) l.remaining = parseCount(rem);
+    const iv = vals.get(p + 'interval-milliseconds');
+    const ms = iv === undefined ? undefined : parseCount(iv);
+    if (ms !== undefined && ms > 0 && ms <= MAX_WAIT_MS) l.windowMs = ms;
+    if (l.max !== undefined || l.remaining !== undefined) out.push(l);
+  }
+  const day = vals.get(p + 'daily');
+  const dayRem = vals.get(p + 'daily-remaining');
+  if (day !== undefined || dayRem !== undefined) {
+    const l = newLimit('daily', 'requests', 'hubspot');
+    l.windowMs = 86400000;
+    if (day !== undefined) l.max = parseCount(day);
+    if (dayRem !== undefined) l.remaining = parseCount(dayRem);
+    if (l.max !== undefined || l.remaining !== undefined) out.push(l);
+  }
+  return out;
+}
+
+// Shopify REST Admin API: X-Shopify-Shop-Api-Call-Limit is "used/size" for a
+// leaky bucket, such as "32/40". No reset time is sent.
+//
+// https://shopify.dev/docs/api/admin-rest/usage/rate-limits
+function parseShopify(vals: Map<string, string>): Limit[] {
+  const v = vals.get('x-shopify-shop-api-call-limit');
+  if (v === undefined) return [];
+  const i = v.indexOf('/');
+  if (i < 0) return [];
+  const used = parseCount(v.slice(0, i));
+  const size = parseCount(v.slice(i + 1));
+  if (used === undefined || size === undefined || size === 0) return [];
+  const l = newLimit('default', 'requests', 'shopify');
+  l.used = used;
+  l.max = size;
+  l.remaining = Math.max(0, size - used);
   return [l];
 }
 
