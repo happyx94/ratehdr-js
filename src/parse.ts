@@ -59,8 +59,8 @@ export type Kind =
 export interface Limit {
   /**
    * Identifies the bucket within its scheme: "requests", "project-tokens",
-   * "priority-input-tokens", an IETF policy name, or a GitHub resource such as
-   * "core". Never empty.
+   * "priority-input-tokens", an IETF policy name, a GitLab throttle, or a
+   * GitHub resource such as "core". Never empty.
    */
   name: string;
   kind: Kind;
@@ -68,7 +68,7 @@ export interface Limit {
   /** Size of the bucket. */
   max: number | undefined;
   remaining: number | undefined;
-  /** Only sent by some APIs (x-ratelimit-used on GitHub). */
+  /** Only sent by some APIs (x-ratelimit-used on GitHub, RateLimit-Observed on GitLab, Shopify's call limit). */
   used: number | undefined;
   /** When the bucket is expected to be full again (for IETF RateLimit, the end of the window). */
   reset: Date | undefined;
@@ -730,13 +730,24 @@ const secondsToMs = (s: number) => (s * 1000 <= Number.MAX_SAFE_INTEGER ? s * 10
 // policies ("100, 100;w=60"); the first value is the limit and a matching w
 // parameter gives the window.
 //
+// GitLab adds RateLimit-Name (the throttle), RateLimit-Observed (requests
+// counted in the window) and, on a 429, RateLimit-ResetTime (an HTTP-date).
+// It also rounds RateLimit-Limit to a per-minute figure while Remaining is
+// counted against the real limit, so with a one-hour window the trio can say
+// 120 max and 7150 remaining. When Observed is sent and something remains,
+// max is taken from remaining + observed, which is the real limit.
+//
 // https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-ratelimit-headers-06
+// https://docs.gitlab.com/administration/settings/user_and_ip_rate_limits/
 function parseIETFLegacy(vals: Map<string, string>, nowMs: number): Limit[] {
   const lim = vals.get('ratelimit-limit');
   const rem = vals.get('ratelimit-remaining');
   const rst = vals.get('ratelimit-reset');
   if (lim === undefined && rem === undefined && rst === undefined) return [];
-  const l = newLimit('default', 'requests', 'ietf-legacy');
+  const rawName = vals.get('ratelimit-name');
+  // fetch Headers joins repeated lines with ", ".
+  const name = rawName?.split(',')[0]!.trim();
+  const l = newLimit(name !== undefined && isLimitName(name) ? name : 'default', 'requests', 'ietf-legacy');
   if (lim !== undefined) {
     l.max = parseCount(firstToken(lim));
     if (l.max !== undefined) {
@@ -756,13 +767,36 @@ function parseIETFLegacy(vals: Map<string, string>, nowMs: number): Limit[] {
     }
   }
   if (rem !== undefined) l.remaining = parseCount(firstToken(rem));
+  const obs = vals.get('ratelimit-observed');
+  if (obs !== undefined) l.used = parseCount(firstToken(obs));
+  if (l.remaining !== undefined && l.remaining > 0 && l.used !== undefined) {
+    const total = l.remaining + l.used;
+    if (total <= Number.MAX_SAFE_INTEGER && total !== l.max) {
+      l.max = total;
+      l.windowMs = undefined; // the w parameter, if any, described the rounded figure
+    }
+  }
   if (rst !== undefined) {
     const t = parseReset(firstToken(rst), nowMs);
     if (t !== undefined) l.reset = toDate(t);
   }
-  if (l.max === undefined && l.remaining === undefined && !l.reset) return [];
+  // RateLimit-ResetTime is only a fallback: GitLab always sends RateLimit-Reset
+  // next to it. A value joined with ", " (an HTTP-date already has a comma) is
+  // not split here.
+  if (!l.reset) {
+    const rt = vals.get('ratelimit-resettime');
+    if (rt !== undefined) {
+      const t = parseHTTPDate(rt, nowMs);
+      if (t !== undefined) l.reset = toDate(t);
+    }
+  }
+  if (l.max === undefined && l.remaining === undefined && l.used === undefined && !l.reset) return [];
   return [l];
 }
+
+// A short header token (letters, digits, "_", "-", ".") is accepted as a
+// limit name, so odd values never end up in logs or metrics labels.
+const isLimitName = (v: string) => /^[A-Za-z0-9_.-]{1,64}$/.test(v);
 
 // The structured RateLimit and RateLimit-Policy fields.
 //

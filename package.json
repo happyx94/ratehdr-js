@@ -1,7 +1,7 @@
 {
   "name": "ratehdr",
-  "version": "0.2.0",
-  "description": "Parse rate limit headers (Retry-After, IETF RateLimit, OpenAI, Anthropic, GitHub, X, Linear, HubSpot, Shopify) and retry fetch on 429. Zero dependencies.",
+  "version": "0.3.0",
+  "description": "Parse rate limit headers (Retry-After, IETF RateLimit, OpenAI, Anthropic, GitHub, GitLab, X, Linear, HubSpot, Shopify) and retry fetch on 429. Zero dependencies.",
   "keywords": [
     "rate-limit",
     "ratelimit",
@@ -14,6 +14,7 @@
     "openai",
     "anthropic",
     "github",
+    "gitlab",
     "cloudflare",
     "linear",
     "hubspot",

@@ -204,3 +204,112 @@ test('mixed families sort by scheme', () => {
   );
   assert.deepEqual(got.sources, ['x-ratelimit', 'x-ratelimit-named', 'x-rate-limit', 'hubspot', 'shopify']);
 });
+
+const httpDate = (ms) => new Date(Math.floor((now + ms) / 1000) * 1000).toUTCString();
+const whole = (ms) => new Date(Math.floor((now + ms) / 1000) * 1000);
+
+test('gitlab', () => {
+  // docs.gitlab.com/administration/settings/user_and_ip_rate_limits/ and
+  // lib/gitlab/rack_attack/request_throttle_data.rb
+  const got = parse(
+    hdr(
+      'RateLimit-Name', 'throttle_authenticated_api',
+      'RateLimit-Limit', '2000',
+      'RateLimit-Observed', '67',
+      'RateLimit-Remaining', '1933',
+      'RateLimit-Reset', unixS(30 * S),
+    ),
+    now,
+  );
+  assert.deepEqual(got.sources, ['ietf-legacy']);
+  assert.deepEqual(got.limits, [lim('throttle_authenticated_api', 'requests', 'ietf-legacy', 2000, 1933, after(30 * S), undefined, 67)]);
+});
+
+test('gitlab rounded limit', () => {
+  // Self-managed defaults: 7200 per 3600s, sent as RateLimit-Limit 120.
+  let got = parse(
+    hdr(
+      'RateLimit-Name', 'throttle_authenticated_api',
+      'RateLimit-Limit', '120',
+      'RateLimit-Observed', '50',
+      'RateLimit-Remaining', '7150',
+      'RateLimit-Reset', unixS(20 * MIN),
+    ),
+    now,
+  );
+  assert.deepEqual(got.limits, [lim('throttle_authenticated_api', 'requests', 'ietf-legacy', 7200, 7150, after(20 * MIN), undefined, 50)]);
+  // A period under a minute rounds the other way: 10 per 30s is sent as 20.
+  got = parse(hdr('RateLimit-Limit', '20', 'RateLimit-Observed', '4', 'RateLimit-Remaining', '6'), now);
+  assert.deepEqual(got.limits, [lim('default', 'requests', 'ietf-legacy', 10, 6, undefined, undefined, 4)]);
+});
+
+test('gitlab throttled keeps the sent limit', () => {
+  const got = parse(
+    hdr(
+      'Retry-After', '30',
+      'RateLimit-Name', 'throttle_unauthenticated_api',
+      'RateLimit-Limit', '60',
+      'RateLimit-Observed', '67',
+      'RateLimit-Remaining', '0',
+      'RateLimit-Reset', unixS(30 * S),
+      'RateLimit-ResetTime', httpDate(30 * S),
+    ),
+    now,
+  );
+  assert.deepEqual(got.sources, ['retry-after', 'ietf-legacy']);
+  assert.deepEqual(got.limits, [lim('throttle_unauthenticated_api', 'requests', 'ietf-legacy', 60, 0, whole(30 * S), undefined, 67)]);
+  assert.equal(got.waitFor(), 30 * S);
+});
+
+test('gitlab reset time fallback', () => {
+  const got = parse(hdr('RateLimit-Limit', '60', 'RateLimit-Remaining', '0', 'RateLimit-ResetTime', httpDate(MIN)), now);
+  assert.deepEqual(got.limits, [lim('default', 'requests', 'ietf-legacy', 60, 0, whole(MIN))]);
+});
+
+test('legacy name is validated', () => {
+  for (const n of ['has space', 'semi;colon', 'a'.repeat(65), 'caf\u00e9']) {
+    const got = parse(hdr('RateLimit-Name', n, 'RateLimit-Limit', '10', 'RateLimit-Remaining', '5'), now);
+    assert.deepEqual(got.limits, [lim('default', 'requests', 'ietf-legacy', 10, 5)]);
+  }
+  assert.deepEqual(parse(hdr('RateLimit-Name', 'x'), now).limits, []);
+});
+
+test('legacy without observed is unchanged', () => {
+  const got = parse(hdr('RateLimit-Limit', '100, 100;w=60', 'RateLimit-Remaining', '150'), now);
+  assert.deepEqual(got.limits, [lim('default', 'requests', 'ietf-legacy', 100, 150, undefined, MIN)]);
+});
+
+test('gitlab edge cases', () => {
+  const one = (...kv) => parse(hdr(...kv), now).limits;
+  // The w parameter described the rounded figure, so it goes when max changes.
+  assert.deepEqual(one('RateLimit-Limit', '120, 120;w=60', 'RateLimit-Observed', '50', 'RateLimit-Remaining', '7150'), [
+    lim('default', 'requests', 'ietf-legacy', 7200, 7150, undefined, undefined, 50),
+  ]);
+  // When the sum matches the sent limit, the window stays.
+  assert.deepEqual(one('RateLimit-Limit', '100, 100;w=60', 'RateLimit-Observed', '40', 'RateLimit-Remaining', '60'), [
+    lim('default', 'requests', 'ietf-legacy', 100, 60, undefined, MIN, 40),
+  ]);
+  // A sum past the safe integer range keeps the sent limit.
+  const big = String(Number.MAX_SAFE_INTEGER);
+  assert.deepEqual(one('RateLimit-Limit', '120', 'RateLimit-Observed', '1', 'RateLimit-Remaining', big), [
+    lim('default', 'requests', 'ietf-legacy', 120, Number.MAX_SAFE_INTEGER, undefined, undefined, 1),
+  ]);
+  // A bad Observed is ignored.
+  assert.deepEqual(one('RateLimit-Limit', '120', 'RateLimit-Observed', 'lots', 'RateLimit-Remaining', '7150'), [
+    lim('default', 'requests', 'ietf-legacy', 120, 7150),
+  ]);
+  // Observed without Remaining is reported but can't fix max.
+  assert.deepEqual(one('RateLimit-Limit', '120', 'RateLimit-Observed', '50'), [
+    lim('default', 'requests', 'ietf-legacy', 120, undefined, undefined, undefined, 50),
+  ]);
+});
+
+test('gitlab repeated name', () => {
+  // fetch Headers joins repeated fields with ", ".
+  const h = new Headers();
+  h.append('RateLimit-Name', 'throttle_authenticated_api');
+  h.append('RateLimit-Name', 'throttle_authenticated_api');
+  h.append('RateLimit-Limit', '10');
+  h.append('RateLimit-Remaining', '5');
+  assert.deepEqual(parse(h, now).limits, [lim('throttle_authenticated_api', 'requests', 'ietf-legacy', 10, 5)]);
+});

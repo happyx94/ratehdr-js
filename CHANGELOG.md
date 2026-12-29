@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.0
+
+Matches Go ratehdr v0.3.0.
+
+- GitLab: `RateLimit-Name` becomes the limit's `name` (it was always `default`), `RateLimit-Observed`
+  fills `used`, and `RateLimit-ResetTime` is used when `RateLimit-Reset` is missing or
+  unparsable.
+- GitLab rounds `RateLimit-Limit` to a per-minute figure while `RateLimit-Remaining` counts against
+  the real limit. With a window other than one minute, `max` was wrong (120 max, 7150 remaining on
+  self-managed defaults). When `RateLimit-Observed` is sent and something remains, `max` is now
+  `remaining + used`.
+- Servers that send only `RateLimit-Limit`, `-Remaining` and `-Reset` parse exactly as before. Code
+  that matched a GitLab limit by the name `default` needs the throttle name now.
+
 ## 0.2.0
 
 New header families, matching Go ratehdr v0.2.0. Additions only: limits that parsed before still parse the same way.
