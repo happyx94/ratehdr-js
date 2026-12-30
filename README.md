@@ -4,7 +4,7 @@
 [![CI](https://github.com/happyx94/ratehdr-js/actions/workflows/ci.yml/badge.svg)](https://github.com/happyx94/ratehdr-js/actions/workflows/ci.yml)
 
 Parse rate limit headers (Retry-After, IETF RateLimit, OpenAI, Anthropic, GitHub, GitLab, X, Linear,
-HubSpot, Shopify) and retry fetch on 429.
+HubSpot, Shopify, Discord, Reddit, Zendesk, Mapbox) and retry fetch on 429.
 
 Every API spells its limits differently: OpenAI sends `6m0s`, Anthropic sends an RFC 3339 time,
 GitHub sends Unix seconds, OpenRouter sends Unix milliseconds, Cloudflare sends an IETF structured field.
@@ -91,11 +91,12 @@ const res = await fetchRetry('https://api.example.com/v1/things', { method: 'POS
 | `ietf-legacy` | `RateLimit-Limit`, `-Remaining`, `-Reset`, plus GitLab's `-Name`, `-Observed`, `-ResetTime` | seconds, Unix s (GitLab) | [draft 06](https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-ratelimit-headers-06), [GitLab](https://docs.gitlab.com/administration/settings/user_and_ip_rate_limits/) |
 | `openai` | `x-ratelimit-{limit,remaining,reset}-{name}` | `1s`, `6m0s`, `20ms`, or seconds | [OpenAI](https://developers.openai.com/api/docs/guides/rate-limits), [Azure OpenAI](https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/quota), [Groq](https://console.groq.com/docs/rate-limits), [Mistral](https://docs.mistral.ai/resources/known-limitations) |
 | `anthropic` | `anthropic-ratelimit-{name}-{limit,remaining,reset}`, `anthropic-priority-*`, `anthropic-fast-*` | RFC 3339 | [Anthropic](https://platform.claude.com/docs/en/api/rate-limits) |
-| `x-ratelimit` | `x-ratelimit-{limit,remaining,used,reset,resource}` | Unix s or ms | [GitHub](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api), [OpenRouter](https://openrouter.ai/docs/api-reference/limits) |
+| `x-ratelimit` | `x-ratelimit-{limit,remaining,used,reset,resource}`, plus Discord's `-reset-after` and `-bucket` | Unix s or ms, seconds (`-reset-after`) | [GitHub](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api), [OpenRouter](https://openrouter.ai/docs/api-reference/limits), [Discord](https://docs.discord.com/developers/topics/rate-limits), [Reddit](https://support.reddithelp.com/hc/en-us/articles/16160319875092-Reddit-Data-API-Wiki) |
 | `x-ratelimit-named` | `x-ratelimit-{name}-{limit,remaining,reset}` | Unix ms (Linear), or by size | [Linear](https://linear.app/developers/rate-limiting) |
-| `x-rate-limit` | `x-rate-limit-{limit,remaining,reset}`, `x-app-limit-24hour-*`, `x-user-limit-24hour-*` | Unix s | [X](https://docs.x.com/x-api/fundamentals/rate-limits) |
+| `x-rate-limit` | `x-rate-limit-{limit,remaining,reset}`, `x-app-limit-24hour-*`, `x-user-limit-24hour-*`, plus Mapbox's `-interval` and Zendesk's bare `x-rate-limit` | Unix s | [X](https://docs.x.com/x-api/fundamentals/rate-limits), [Mapbox](https://docs.mapbox.com/api/), [Zendesk](https://developer.zendesk.com/documentation/api-basics/best-practices/best-practices-for-avoiding-rate-limiting) |
 | `hubspot` | `X-HubSpot-RateLimit-{Max,Remaining,Interval-Milliseconds}`, `-Daily`, `-Daily-Remaining` | none | [HubSpot](https://developers.hubspot.com/docs/developer-tooling/platform/usage-guidelines) |
 | `shopify` | `X-Shopify-Shop-Api-Call-Limit` (`32/40`) | none | [Shopify](https://shopify.dev/docs/api/admin-rest/usage/rate-limits) |
+| `zendesk` | `Zendesk-RateLimit-{endpoint}` (`total=100; remaining=99; resets=41`) | seconds | [Zendesk](https://developer.zendesk.com/api-reference/ticketing/tickets/tickets/) |
 
 `info.sources` lists every scheme that matched, since one response often carries several
 (`Retry-After` plus `x-ratelimit-*`).
@@ -140,7 +141,22 @@ const res = await fetchRetry('https://api.example.com/v1/things', { method: 'POS
   per-action limits such as issue creation are not in these headers at all.
 - **Shopify** REST reports a leaky bucket as `used/size`. `used` and `max` come from it and
   `remaining` is the difference. There is no reset time; the bucket drains at a rate set by the plan.
-- **Clock skew.** Absolute resets (Anthropic, GitHub, GitLab, OpenRouter, Linear, X) are compared with
+- **Discord** names each limit by `X-RateLimit-Bucket`. The bucket leaves out the route's top-level
+  resource (channel, guild or webhook id), and routes with different ids can have separate limits, so
+  key a queue on the bucket plus that id. `X-RateLimit-Reset-After` is read before the absolute
+  `X-RateLimit-Reset`, so a wrong local clock doesn't change the wait. A global 429 has no bucket
+  headers: it sends `Retry-After`, `X-RateLimit-Global` and `X-RateLimit-Scope`, and only
+  `Retry-After` is read. The JSON body's `retry_after` is more precise if you need sub-second waits.
+- **Reddit** sends `X-Ratelimit-Used` and `-Remaining` but no limit, so `max` is their sum. Reddit
+  calls all three values approximate. Whenever `x-ratelimit-limit` is missing or unreadable and both
+  of the others are present, `max` is filled the same way.
+- **Zendesk** sends the account limit twice: the `RateLimit-*` trio (`ietf-legacy`) and `X-Rate-Limit`
+  with `-Remaining` (`x-rate-limit`, `max` from the bare header when `X-Rate-Limit-Limit` is absent).
+  Some endpoints also send their own limit in `Zendesk-RateLimit-{endpoint}`, which becomes a
+  `zendesk` limit named after the endpoint (`tickets-index`, `tickets-update`, `search-index`).
+- **Mapbox** sends `X-Rate-Limit-Interval` (always 60), which becomes `windowMs`, and no remaining
+  count.
+- **Clock skew.** Absolute resets (Anthropic, GitHub, GitLab, OpenRouter, Linear, X, Mapbox) are compared with
   your clock. If your clock is off, so is the wait.
 - **Browsers** only expose headers the server lists in `Access-Control-Expose-Headers` on
   cross-origin responses.

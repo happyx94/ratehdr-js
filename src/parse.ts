@@ -8,12 +8,14 @@ import { intParam, parseSFList, strParam } from './sf.js';
  * - `ietf-legacy`: the RateLimit-Limit / -Remaining / -Reset trio.
  * - `openai`: x-ratelimit-{limit,remaining,reset}-{name}, also used by Azure OpenAI, Groq and Mistral.
  * - `anthropic`: anthropic-*-{limit,remaining,reset}.
- * - `x-ratelimit`: x-ratelimit-{limit,remaining,reset} without a suffix (GitHub, OpenRouter and others).
+ * - `x-ratelimit`: x-ratelimit-{limit,remaining,reset} without a suffix (GitHub, OpenRouter,
+ *   Discord with -reset-after and -bucket, Reddit).
  * - `x-ratelimit-named`: x-ratelimit-{name}-{limit,remaining,reset}, bucket name first (Linear).
  * - `x-rate-limit`: x-rate-limit-{limit,remaining,reset} plus x-app-limit-24hour-* and
- *   x-user-limit-24hour-* (X API).
+ *   x-user-limit-24hour-* (X API), Mapbox's x-rate-limit-interval and Zendesk's bare x-rate-limit.
  * - `hubspot`: X-HubSpot-RateLimit-{Max,Remaining,Interval-Milliseconds,Daily,Daily-Remaining}.
  * - `shopify`: X-Shopify-Shop-Api-Call-Limit ("32/40").
+ * - `zendesk`: Zendesk-RateLimit-{endpoint} ("total=100; remaining=99; resets=41").
  */
 export type Scheme =
   | 'retry-after'
@@ -25,7 +27,8 @@ export type Scheme =
   | 'x-ratelimit-named'
   | 'x-rate-limit'
   | 'hubspot'
-  | 'shopify';
+  | 'shopify'
+  | 'zendesk';
 
 /** All schemes, in the order used for sorting. */
 export const SCHEMES: readonly Scheme[] = Object.freeze([
@@ -39,6 +42,7 @@ export const SCHEMES: readonly Scheme[] = Object.freeze([
   'x-rate-limit',
   'hubspot',
   'shopify',
+  'zendesk',
 ] as const);
 
 /**
@@ -218,6 +222,7 @@ export function parse(headers: HeadersInput, now: Date | number = Date.now()): R
     ...parseDashed(vals, nowMs),
     ...parseHubSpot(vals),
     ...parseShopify(vals),
+    ...parseZendesk(vals, nowMs),
   ];
   for (const l of limits) sources.add(l.scheme);
   limits.sort((a, b) => {
@@ -583,9 +588,17 @@ function parseAnthropic(vals: Map<string, string>, nowMs: number): Limit[] {
 // GitHub:     https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api
 // OpenRouter: https://openrouter.ai/docs/api-reference/limits
 //
+// Discord:    https://docs.discord.com/developers/topics/rate-limits
+// Reddit:     https://support.reddithelp.com/hc/en-us/articles/16160319875092-Reddit-Data-API-Wiki
+//
 // GitHub sends reset as Unix seconds, OpenRouter as Unix milliseconds; the size
 // heuristic in parseReset tells them apart. x-ratelimit-reset-after, if sent,
 // is seconds from now and takes precedence.
+//
+// The name is x-ratelimit-resource (GitHub), else x-ratelimit-bucket
+// (Discord's id for routes that count against the same limit,
+// minus the channel, guild or webhook id), else "default". When no limit
+// is sent but used and remaining are (Reddit), max is their sum.
 function parseXRateLimit(vals: Map<string, string>, nowMs: number): Limit[] {
   const lim = vals.get('x-ratelimit-limit');
   const rem = vals.get('x-ratelimit-remaining');
@@ -593,10 +606,17 @@ function parseXRateLimit(vals: Map<string, string>, nowMs: number): Limit[] {
   const after = vals.get('x-ratelimit-reset-after');
   const used = vals.get('x-ratelimit-used');
   if (lim === undefined && rem === undefined && rst === undefined && after === undefined && used === undefined) return [];
-  const l = newLimit(vals.get('x-ratelimit-resource') || 'default', 'requests', 'x-ratelimit');
+  // fetch Headers joins repeated lines with ", ".
+  const bucket = vals.get('x-ratelimit-bucket')?.split(',')[0]!.trim();
+  const name = vals.get('x-ratelimit-resource') || (bucket !== undefined && isLimitName(bucket) ? bucket : 'default');
+  const l = newLimit(name, 'requests', 'x-ratelimit');
   if (lim !== undefined) l.max = parseCount(lim);
   if (rem !== undefined) l.remaining = parseCount(rem);
   if (used !== undefined) l.used = parseCount(used);
+  if (l.max === undefined && l.used !== undefined && l.remaining !== undefined) {
+    const total = l.used + l.remaining;
+    if (Number.isSafeInteger(total)) l.max = total;
+  }
   if (after !== undefined) {
     const s = parsePlainFloat(after);
     if (s !== undefined) l.reset = toDate(nowMs + s * 1000);
@@ -639,7 +659,14 @@ function parseNamed(vals: Map<string, string>, nowMs: number): Limit[] {
 // x-rate-limit-{limit,remaining,reset} and the X API's 24-hour families
 // x-app-limit-24hour-* and x-user-limit-24hour-*. X sends Unix seconds.
 //
+// Two neighbors share the default family. Zendesk sends the account limit as
+// a bare x-rate-limit next to x-rate-limit-remaining; it is used as max when
+// x-rate-limit-limit is absent. Mapbox adds x-rate-limit-interval, the window
+// in seconds.
+//
 // https://docs.x.com/x-api/fundamentals/rate-limits
+// https://developer.zendesk.com/documentation/api-basics/best-practices/best-practices-for-avoiding-rate-limiting
+// https://docs.mapbox.com/api/
 const DASHED: ReadonlyArray<readonly [prefix: string, name: string, windowMs: number | undefined]> = [
   ['x-rate-limit-', 'default', undefined],
   ['x-app-limit-24hour-', 'app-24hour', 86400000],
@@ -649,12 +676,17 @@ const DASHED: ReadonlyArray<readonly [prefix: string, name: string, windowMs: nu
 function parseDashed(vals: Map<string, string>, nowMs: number): Limit[] {
   const out: Limit[] = [];
   for (const [prefix, name, windowMs] of DASHED) {
-    const lim = vals.get(prefix + 'limit');
+    const lim = vals.get(prefix + 'limit') ?? (name === 'default' ? vals.get('x-rate-limit') : undefined);
     const rem = vals.get(prefix + 'remaining');
     const rst = vals.get(prefix + 'reset');
     if (lim === undefined && rem === undefined && rst === undefined) continue;
     const l = newLimit(name, 'requests', 'x-rate-limit');
     l.windowMs = windowMs;
+    if (name === 'default') {
+      const iv = vals.get('x-rate-limit-interval');
+      const s = iv === undefined ? undefined : parseCount(iv);
+      if (s !== undefined && s > 0) l.windowMs = secondsToMs(s);
+    }
     if (lim !== undefined) l.max = parseCount(lim);
     if (rem !== undefined) l.remaining = parseCount(rem);
     if (rst !== undefined) {
@@ -715,6 +747,48 @@ function parseShopify(vals: Map<string, string>): Limit[] {
   l.max = size;
   l.remaining = Math.max(0, size - used);
   return [l];
+}
+
+// Zendesk's per-endpoint headers, zendesk-ratelimit-{name}: total=100;
+// remaining=99; resets=41. total is the allocation, remaining what is left and
+// resets the seconds until it refills. The name is the endpoint
+// ("tickets-index", "tickets-update", "search-index").
+// Zendesk's account-wide limit arrives in x-rate-limit and the RateLimit-*
+// trio, read by the other parsers.
+//
+// https://developer.zendesk.com/documentation/api-basics/best-practices/best-practices-for-avoiding-rate-limiting
+// https://developer.zendesk.com/api-reference/ticketing/tickets/tickets/
+function parseZendesk(vals: Map<string, string>, nowMs: number): Limit[] {
+  const p = 'zendesk-ratelimit-';
+  const out: Limit[] = [];
+  for (const [k, raw] of vals) {
+    if (!k.startsWith(p)) continue;
+    const name = k.slice(p.length);
+    if (!isLimitName(name)) continue;
+    const l = newLimit(name, 'requests', 'zendesk');
+    // fetch Headers joins repeated lines with ", ".
+    for (const part of raw.split(',')[0]!.split(';')) {
+      const eq = part.indexOf('=');
+      if (eq < 0) continue;
+      const val = part.slice(eq + 1).trim();
+      switch (part.slice(0, eq).trim().toLowerCase()) {
+        case 'total':
+          l.max = parseCount(val);
+          break;
+        case 'remaining':
+          l.remaining = parseCount(val);
+          break;
+        case 'resets': {
+          const s = parsePlainFloat(val);
+          if (s !== undefined) l.reset = toDate(nowMs + s * 1000);
+          break;
+        }
+      }
+    }
+    if (l.max === undefined && l.remaining === undefined && !l.reset) continue;
+    out.push(l);
+  }
+  return out;
 }
 
 function firstToken(v: string): string {

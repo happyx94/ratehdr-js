@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.4.0
+
+Matches Go ratehdr v0.4.0.
+
+Breaking:
+
+- Discord limits are named by `X-RateLimit-Bucket` instead of `default`.
+- `Scheme` gains `'zendesk'` (`SCHEMES` has 11 entries). An exhaustive `switch` with a `never` check
+  stops compiling until it handles it.
+- `max` is now filled for responses with `x-ratelimit-used` and `-remaining` but no readable
+  `-limit`, where it was undefined.
+- A response with only a bare `X-Rate-Limit` header now yields a `x-rate-limit` limit.
+
+Changes:
+
+- Discord: `X-RateLimit-Bucket` becomes the limit's `name`. Pair it with the route's channel,
+  guild or webhook id to key a queue. `X-RateLimit-Reset-After` was already preferred over
+  `X-RateLimit-Reset`.
+- Reddit, and any API that sends `x-ratelimit-used` and `-remaining` without `-limit`: `max` is
+  `used + remaining`.
+- Zendesk: the per-endpoint `Zendesk-RateLimit-{endpoint}` headers (`total=100; remaining=99;
+  resets=41`) are read. New scheme `zendesk`, with the endpoint as the name. The bare `X-Rate-Limit`
+  account limit fills `max` of the `x-rate-limit` limit when `X-Rate-Limit-Limit` is absent.
+- Mapbox: `X-Rate-Limit-Interval` fills `windowMs`.
+
 ## 0.3.0
 
 Matches Go ratehdr v0.3.0.

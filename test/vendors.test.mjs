@@ -313,3 +313,129 @@ test('gitlab repeated name', () => {
   h.append('RateLimit-Remaining', '5');
   assert.deepEqual(parse(h, now).limits, [lim('throttle_authenticated_api', 'requests', 'ietf-legacy', 10, 5)]);
 });
+
+test('discord', () => {
+  // https://docs.discord.com/developers/topics/rate-limits
+  const got = parse(
+    hdr(
+      'X-RateLimit-Limit', '5',
+      'X-RateLimit-Remaining', '0',
+      'X-RateLimit-Reset', unixS(H), // a skewed clock would show this
+      'X-RateLimit-Reset-After', '1.250',
+      'X-RateLimit-Bucket', 'abcd1234',
+    ),
+    now,
+  );
+  assert.deepEqual(got.sources, ['x-ratelimit']);
+  assert.deepEqual(got.limits, [lim('abcd1234', 'requests', 'x-ratelimit', 5, 0, after(1250), undefined, undefined)]);
+  assert.equal(got.waitFor(), 1250);
+
+  const g = parse(hdr('Retry-After', '65', 'X-RateLimit-Global', 'true', 'X-RateLimit-Scope', 'global'), now);
+  assert.deepEqual(g.sources, ['retry-after']);
+  assert.deepEqual(g.limits, []);
+  assert.equal(g.waitFor(), 65000);
+
+  assert.equal(parse(hdr('X-RateLimit-Remaining', '1', 'X-RateLimit-Resource', 'core', 'X-RateLimit-Bucket', 'abcd'), now).limits[0].name, 'core');
+  assert.equal(parse(hdr('X-RateLimit-Remaining', '1', 'X-RateLimit-Bucket', 'a b'), now).limits[0].name, 'default');
+  // fetch Headers works too
+  assert.equal(parse(new Headers({ 'x-ratelimit-remaining': '1', 'x-ratelimit-bucket': 'ff00' }), now).limits[0].name, 'ff00');
+});
+
+test('reddit', () => {
+  // https://support.reddithelp.com/hc/en-us/articles/16160319875092-Reddit-Data-API-Wiki
+  assert.deepEqual(parse(hdr('X-Ratelimit-Used', '2', 'X-Ratelimit-Remaining', '98.0', 'X-Ratelimit-Reset', '388'), now).limits, [
+    lim('default', 'requests', 'x-ratelimit', 100, 98, after(388 * S), undefined, 2),
+  ]);
+  assert.deepEqual(parse(hdr('X-RateLimit-Limit', '60', 'X-RateLimit-Remaining', '10', 'X-RateLimit-Used', '49'), now).limits, [
+    lim('default', 'requests', 'x-ratelimit', 60, 10, undefined, undefined, 49),
+  ]);
+  assert.deepEqual(parse(hdr('X-RateLimit-Used', '3'), now).limits, [
+    lim('default', 'requests', 'x-ratelimit', undefined, undefined, undefined, undefined, 3),
+  ]);
+  assert.equal(parse(hdr('X-RateLimit-Used', '1', 'X-RateLimit-Remaining', String(Number.MAX_SAFE_INTEGER)), now).limits[0].max, undefined);
+});
+
+test('zendesk', () => {
+  // https://developer.zendesk.com/documentation/api-basics/best-practices/best-practices-for-avoiding-rate-limiting
+  const got = parse(
+    hdr(
+      'X-Rate-Limit', '700',
+      'Ratelimit-Limit', '700',
+      'X-Rate-Limit-Remaining', '699',
+      'Ratelimit-Remaining', '699',
+      'Ratelimit-Reset', '41',
+      'Zendesk-Ratelimit-Tickets-Index', 'total=100; remaining=99; resets=41',
+    ),
+    now,
+  );
+  assert.deepEqual(got.sources, ['ietf-legacy', 'x-rate-limit', 'zendesk']);
+  assert.deepEqual(got.limits, [
+    lim('default', 'requests', 'ietf-legacy', 700, 699, after(41 * S), undefined, undefined),
+    lim('default', 'requests', 'x-rate-limit', 700, 699, undefined, undefined, undefined),
+    lim('tickets-index', 'requests', 'zendesk', 100, 99, after(41 * S), undefined, undefined),
+  ]);
+
+  const more = parse(
+    hdr(
+      'zendesk-ratelimit-tickets-update', ' Total = 100 ;REMAINING=0;resets=7 ',
+      'zendesk-ratelimit-tickets-index-deep-pagination', 'total=30; remaining=29; resets=60, total=30; remaining=28; resets=60',
+      'zendesk-ratelimit-search-index', 'garbage',
+      'zendesk-ratelimit-', 'total=1',
+    ),
+    now,
+  );
+  assert.deepEqual(more.limits, [
+    lim('tickets-index-deep-pagination', 'requests', 'zendesk', 30, 29, after(MIN), undefined, undefined),
+    lim('tickets-update', 'requests', 'zendesk', 100, 0, after(7 * S), undefined, undefined),
+  ]);
+  assert.equal(more.waitFor(), 7000);
+
+  assert.deepEqual(parse(hdr('X-Rate-Limit', '700', 'X-Rate-Limit-Limit', '900'), now).limits, [
+    lim('default', 'requests', 'x-rate-limit', 900, undefined, undefined, undefined, undefined),
+  ]);
+});
+
+test('mapbox', () => {
+  // https://docs.mapbox.com/api/
+  assert.deepEqual(parse(hdr('X-Rate-Limit-Interval', '60', 'X-Rate-Limit-Limit', '100000', 'X-Rate-Limit-Reset', unixS(30 * S)), now).limits, [
+    lim('default', 'requests', 'x-rate-limit', 100000, undefined, after(30 * S), MIN, undefined),
+  ]);
+  assert.deepEqual(parse(hdr('X-Rate-Limit-Interval', '60'), now).limits, []);
+  assert.deepEqual(parse(hdr('X-Rate-Limit-Interval', '-5', 'X-Rate-Limit-Limit', '10'), now).limits, [
+    lim('default', 'requests', 'x-rate-limit', 10, undefined, undefined, undefined, undefined),
+  ]);
+});
+
+test('v0.4.0 edges', () => {
+  const name = (h) => parse(h, now).limits[0]?.name;
+  assert.equal(name(hdr('X-RateLimit-Remaining', '1', 'X-RateLimit-Bucket', 'abcd, abcd')), 'abcd');
+  const joined = new Headers();
+  joined.append('x-ratelimit-remaining', '1');
+  joined.append('x-ratelimit-bucket', 'abcd');
+  joined.append('x-ratelimit-bucket', 'abcd');
+  assert.equal(name(joined), 'abcd');
+  assert.equal(name(hdr('X-RateLimit-Remaining', '1', 'X-RateLimit-Bucket', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')), 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+  assert.equal(name(hdr('X-RateLimit-Remaining', '1', 'X-RateLimit-Bucket', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')), 'default');
+  assert.equal(parse(hdr('X-RateLimit-Limit', 'abc', 'X-RateLimit-Used', '1', 'X-RateLimit-Remaining', '9'), now).limits[0].max, 10);
+  assert.equal(parse(hdr('X-RateLimit-Used', '-1', 'X-RateLimit-Remaining', '9'), now).limits[0].max, undefined);
+  assert.deepEqual(parse(hdr('X-Rate-Limit', '700'), now).limits, [
+    lim('default', 'requests', 'x-rate-limit', 700, undefined, undefined, undefined, undefined),
+  ]);
+  // No nanosecond cap here (Go and Swift drop this one): durations are plain ms.
+  assert.equal(parse(hdr('X-Rate-Limit-Interval', '9223372037', 'X-Rate-Limit-Limit', '10'), now).limits[0].windowMs, 9223372037000);
+  const day = parse(hdr('X-Rate-Limit-Interval', '60', 'x-app-limit-24hour-limit', '10'), now).limits;
+  assert.equal(day.length, 1);
+  assert.equal(day[0].name, 'app-24hour');
+  assert.equal(day[0].windowMs, 24 * H);
+  assert.deepEqual(
+    parse(
+      hdr(
+        'zendesk-ratelimit-deleted-tickets-destroy_many', 'remaining=-1; resets=soon; total=',
+        'zendesk-ratelimit-tickets-update', 'resets=7',
+        'zendesk-ratelimit-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'total=1',
+      ),
+      now,
+    ).limits,
+    [lim('tickets-update', 'requests', 'zendesk', undefined, undefined, after(7 * S), undefined, undefined)],
+  );
+});
