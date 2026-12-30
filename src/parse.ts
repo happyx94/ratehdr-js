@@ -122,19 +122,49 @@ export class RateLimitInfo {
    * MAX_WAIT_MS.
    */
   readonly retryAfterMs: number | undefined;
+  /**
+   * True when the server says a 429 came from a limit on all of the caller's
+   * requests, not one route: Discord's `X-RateLimit-Global: true` or
+   * `X-RateLimit-Scope: global`. Pause every queue, not just the one for this
+   * route.
+   */
+  readonly global: boolean;
+  /**
+   * Discord's `X-RateLimit-Scope` in lower case, sent only on a 429: `user`
+   * (a per-route limit for this bot or user), `global` (the caller's limit across all routes)
+   * or `shared` (a limit on the resource, which doesn't count toward
+   * Discord's invalid request limit). Undefined when not sent.
+   */
+  readonly scope: string | undefined;
 
   // Private so only parse() can build one; create() is stripped from the
   // published types.
-  private constructor(at: Date, sources: readonly Scheme[], limits: readonly Limit[], retryAfterMs: number | undefined) {
+  private constructor(
+    at: Date,
+    sources: readonly Scheme[],
+    limits: readonly Limit[],
+    retryAfterMs: number | undefined,
+    global: boolean,
+    scope: string | undefined,
+  ) {
     this.at = at;
     this.sources = sources;
     this.limits = limits;
     this.retryAfterMs = retryAfterMs;
+    this.global = global;
+    this.scope = scope;
   }
 
   /** @internal */
-  static create(at: Date, sources: readonly Scheme[], limits: readonly Limit[], retryAfterMs: number | undefined): RateLimitInfo {
-    return new RateLimitInfo(at, sources, limits, retryAfterMs);
+  static create(
+    at: Date,
+    sources: readonly Scheme[],
+    limits: readonly Limit[],
+    retryAfterMs: number | undefined,
+    global = false,
+    scope?: string,
+  ): RateLimitInfo {
+    return new RateLimitInfo(at, sources, limits, retryAfterMs, global, scope);
   }
 
   /** Reports whether scheme s matched. */
@@ -212,6 +242,13 @@ export function parse(headers: HeadersInput, now: Date | number = Date.now()): R
   const retryAfterMs = parseRetryAfter(vals, nowMs);
   if (retryAfterMs !== undefined) sources.add('retry-after');
 
+  // Discord's X-RateLimit-Global and X-RateLimit-Scope, sent only on a 429.
+  // They add no limit and no source.
+  // https://docs.discord.com/developers/topics/rate-limits
+  const rawScope = vals.get('x-ratelimit-scope');
+  const scope = rawScope !== undefined && isLimitName(rawScope) ? rawScope.toLowerCase() : undefined;
+  const global = vals.get('x-ratelimit-global')?.toLowerCase() === 'true' || scope === 'global';
+
   const limits = [
     ...parseIETF(rl, rlp, nowMs),
     ...parseIETFLegacy(vals, nowMs),
@@ -235,6 +272,8 @@ export function parse(headers: HeadersInput, now: Date | number = Date.now()): R
     Object.freeze(SCHEMES.filter((s) => sources.has(s))),
     Object.freeze(limits),
     retryAfterMs,
+    global,
+    scope,
   );
 }
 
@@ -288,15 +327,78 @@ function collect(headers: HeadersInput): { vals: Map<string, string>; rl: string
       rlp.push(...vs);
       continue;
     }
-    for (const raw of vs) {
-      const v = raw.trim();
-      if (v !== '') {
-        if (!vals.has(lk)) vals.set(lk, v);
-        break;
+    if (vals.has(lk)) continue;
+    lines: for (const raw of vs) {
+      // fetch Headers and some proxies join repeated lines with ", ".
+      for (const piece of splitJoined(lk, raw)) {
+        const v = piece.trim();
+        if (v !== '') {
+          vals.set(lk, v);
+          break lines;
+        }
       }
     }
   }
   return { vals, rl, rlp };
+}
+
+const SPLIT_PREFIXES = [
+  'retry-after',
+  'x-ratelimit-',
+  'ratelimit-',
+  'anthropic-',
+  'x-rate-limit',
+  'x-app-limit-',
+  'x-user-limit-',
+  'x-hubspot-ratelimit-',
+  'x-shopify-shop-api-call-limit',
+  'zendesk-ratelimit-',
+];
+const DAY_NAMES = new Set([
+  'mon',
+  'tue',
+  'wed',
+  'thu',
+  'fri',
+  'sat',
+  'sun',
+  'monday',
+  'tuesday',
+  'wednesday',
+  'thursday',
+  'friday',
+  'saturday',
+  'sunday',
+]);
+
+/**
+ * Splits a value that was joined from repeated header lines with ", ", in
+ * order. A piece that is only a day name is kept together with the next one,
+ * so "Wed, 21 Oct 2015 07:28:00 GMT" (and the RFC 850 form) stays whole.
+ * `name` must be lower case. Only rate limit headers are split, and not the
+ * lists (ratelimit, ratelimit-policy, ratelimit-limit).
+ * @internal
+ */
+export function splitJoined(name: string, value: string): string[] {
+  if (
+    !value.includes(',') ||
+    name === 'ratelimit-limit' ||
+    name === 'ratelimit-policy' ||
+    !SPLIT_PREFIXES.some((p) => name.startsWith(p))
+  ) {
+    return [value];
+  }
+  const parts = value.split(',');
+  const out: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    if (DAY_NAMES.has(parts[i]!.trim().toLowerCase()) && i + 1 < parts.length) {
+      out.push(parts[i]! + ',' + parts[i + 1]!);
+      i++;
+    } else {
+      out.push(parts[i]!);
+    }
+  }
+  return out;
 }
 
 // Retry-After (RFC 9110 section 10.2.3) and retry-after-ms. retry-after-ms is
@@ -606,8 +708,7 @@ function parseXRateLimit(vals: Map<string, string>, nowMs: number): Limit[] {
   const after = vals.get('x-ratelimit-reset-after');
   const used = vals.get('x-ratelimit-used');
   if (lim === undefined && rem === undefined && rst === undefined && after === undefined && used === undefined) return [];
-  // fetch Headers joins repeated lines with ", ".
-  const bucket = vals.get('x-ratelimit-bucket')?.split(',')[0]!.trim();
+  const bucket = vals.get('x-ratelimit-bucket');
   const name = vals.get('x-ratelimit-resource') || (bucket !== undefined && isLimitName(bucket) ? bucket : 'default');
   const l = newLimit(name, 'requests', 'x-ratelimit');
   if (lim !== undefined) l.max = parseCount(lim);
@@ -766,8 +867,8 @@ function parseZendesk(vals: Map<string, string>, nowMs: number): Limit[] {
     const name = k.slice(p.length);
     if (!isLimitName(name)) continue;
     const l = newLimit(name, 'requests', 'zendesk');
-    // fetch Headers joins repeated lines with ", ".
-    for (const part of raw.split(',')[0]!.split(';')) {
+    // A value joined from repeated lines was already split.
+    for (const part of raw.split(';')) {
       const eq = part.indexOf('=');
       if (eq < 0) continue;
       const val = part.slice(eq + 1).trim();
@@ -818,9 +919,7 @@ function parseIETFLegacy(vals: Map<string, string>, nowMs: number): Limit[] {
   const rem = vals.get('ratelimit-remaining');
   const rst = vals.get('ratelimit-reset');
   if (lim === undefined && rem === undefined && rst === undefined) return [];
-  const rawName = vals.get('ratelimit-name');
-  // fetch Headers joins repeated lines with ", ".
-  const name = rawName?.split(',')[0]!.trim();
+  const name = vals.get('ratelimit-name');
   const l = newLimit(name !== undefined && isLimitName(name) ? name : 'default', 'requests', 'ietf-legacy');
   if (lim !== undefined) {
     l.max = parseCount(firstToken(lim));
@@ -855,8 +954,7 @@ function parseIETFLegacy(vals: Map<string, string>, nowMs: number): Limit[] {
     if (t !== undefined) l.reset = toDate(t);
   }
   // RateLimit-ResetTime is only a fallback: GitLab always sends RateLimit-Reset
-  // next to it. A value joined with ", " (an HTTP-date already has a comma) is
-  // not split here.
+  // next to it.
   if (!l.reset) {
     const rt = vals.get('ratelimit-resettime');
     if (rt !== undefined) {

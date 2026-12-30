@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parse, SCHEMES } from '../dist/esm/index.js';
-import { parseReset, parseCount, kindOf, parseDuration, parseHTTPDate } from '../dist/esm/parse.js';
+import { parseReset, parseCount, kindOf, parseDuration, parseHTTPDate, splitJoined } from '../dist/esm/parse.js';
 
 const now = Date.UTC(2026, 11, 22, 2, 15, 0);
 const after = (ms) => new Date(now + ms);
@@ -502,4 +502,72 @@ test('result arrays are frozen', () => {
   const info = parse(hdr('Retry-After', '1', 'x-ratelimit-remaining-tokens', '1'), now);
   assert.ok(Object.isFrozen(info.limits));
   assert.ok(Object.isFrozen(info.sources));
+});
+
+test('joined values', () => {
+  // fetch Headers and some proxies join repeated lines with ", ".
+  const date = 'Tue, 22 Dec 2026 02:15:30 GMT';
+  for (const [h, want] of [
+    [hdr('Retry-After', '5, 5'), 5 * S],
+    [hdr('retry-after', ' , 7, 9'), 7 * S],
+    [hdr('retry-after-ms', '250, 250'), 250],
+    [hdr('Retry-After', date), 30 * S],
+    [hdr('Retry-After', `${date}, ${date}`), 30 * S],
+    [hdr('Retry-After', `${date}, 5`), 30 * S],
+    [hdr('Retry-After', 'Tuesday, 22-Dec-26 02:15:40 GMT, Tuesday, 22-Dec-26 02:15:40 GMT'), 40 * S],
+    [hdr('Retry-After', 'Tue Dec 22 02:15:50 2026, Tue Dec 22 02:15:50 2026'), 50 * S],
+  ]) {
+    assert.equal(parse(h, now).retryAfterMs, want, JSON.stringify(h));
+  }
+  const twice = new Headers();
+  twice.append('Retry-After', '5');
+  twice.append('Retry-After', '5');
+  assert.equal(parse(twice, now).retryAfterMs, 5 * S);
+
+  const gh = new Headers();
+  for (const [k, v] of [
+    ['X-RateLimit-Limit', '60'],
+    ['X-RateLimit-Remaining', '0'],
+    ['X-RateLimit-Reset', '1797905760'],
+    ['X-RateLimit-Resource', 'core'],
+  ]) {
+    gh.append(k, v);
+    gh.append(k, v);
+  }
+  assert.deepEqual(parse(gh, now).limits, [lim('core', 'requests', 'x-ratelimit', 60, 0, after(MIN))]);
+  const reset = new Headers({ 'X-RateLimit-Remaining': '0' });
+  reset.append('X-RateLimit-Reset', 'Tue, 22 Dec 2026 02:16:00 GMT');
+  reset.append('X-RateLimit-Reset', 'Tue, 22 Dec 2026 02:16:00 GMT');
+  assert.deepEqual(parse(reset, now).limits, [lim('default', 'requests', 'x-ratelimit', undefined, 0, after(MIN))]);
+  const oa = parse(hdr('x-ratelimit-remaining-tokens', '10, 10', 'x-ratelimit-reset-tokens', '6m0s, 6m0s'), now);
+  assert.deepEqual(oa.limits.map((l) => l.remaining), [10]);
+  assert.deepEqual(oa.limits.map((l) => l.reset), [after(6 * MIN)]);
+  const an = parse(
+    hdr(
+      'anthropic-ratelimit-requests-remaining', '3, 3',
+      'anthropic-ratelimit-requests-reset', '2026-12-22T02:16:00Z, 2026-12-22T02:16:00Z',
+    ),
+    now,
+  );
+  assert.deepEqual(an.limits.map((l) => l.remaining), [3]);
+  assert.deepEqual(an.limits.map((l) => l.reset), [after(MIN)]);
+
+  // Lists are read whole.
+  const ietf = parse(hdr('RateLimit', '"a";r=1;t=5, "b";r=2', 'RateLimit-Policy', '"a";q=10, "b";q=20'), now);
+  assert.deepEqual(ietf.limits.map((l) => l.name), ['a', 'b']);
+  assert.deepEqual(ietf.limits.map((l) => l.max), [10, 20]);
+  const legacy = parse(hdr('RateLimit-Limit', '100, 100;w=60', 'RateLimit-Remaining', '40, 40'), now);
+  assert.deepEqual(legacy.limits.map((l) => l.windowMs), [MIN]);
+  assert.deepEqual(legacy.limits.map((l) => l.remaining), [40]);
+});
+
+test('splitJoined', () => {
+  assert.deepEqual(splitJoined('retry-after', '5'), ['5']);
+  assert.deepEqual(splitJoined('retry-after', '5, 6'), ['5', ' 6']);
+  assert.deepEqual(splitJoined('retry-after', '5, Wed'), ['5', ' Wed']);
+  assert.deepEqual(splitJoined('retry-after', 'Wed'), ['Wed']);
+  assert.deepEqual(splitJoined('retry-after', 'Wed,'), ['Wed,']);
+  assert.deepEqual(splitJoined('ratelimit-limit', '1, 1;w=1'), ['1, 1;w=1']);
+  assert.deepEqual(splitJoined('ratelimit-policy', 'a, b'), ['a, b']);
+  assert.deepEqual(splitJoined('link', '<a>, <b>'), ['<a>, <b>']);
 });

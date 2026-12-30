@@ -264,6 +264,29 @@ test('gitlab throttled keeps the sent limit', () => {
 test('gitlab reset time fallback', () => {
   const got = parse(hdr('RateLimit-Limit', '60', 'RateLimit-Remaining', '0', 'RateLimit-ResetTime', httpDate(MIN)), now);
   assert.deepEqual(got.limits, [lim('default', 'requests', 'ietf-legacy', 60, 0, whole(MIN))]);
+  // A joined HTTP-date is split back without cutting the date in half.
+  const joined = new Headers({ 'RateLimit-Limit': '60', 'RateLimit-Remaining': '0' });
+  joined.append('RateLimit-ResetTime', httpDate(MIN));
+  joined.append('RateLimit-ResetTime', httpDate(MIN));
+  assert.deepEqual(parse(joined, now).limits, [lim('default', 'requests', 'ietf-legacy', 60, 0, whole(MIN))]);
+});
+
+test('joined values in the newer families', () => {
+  const got = parse(
+    hdr(
+      'X-Shopify-Shop-Api-Call-Limit', '32/40, 32/40',
+      'x-rate-limit-remaining', '5, 5',
+      'x-user-limit-24hour-remaining', '0, 0',
+      'X-HubSpot-RateLimit-Remaining', '3, 3',
+      'X-RateLimit-Requests-Remaining', '7, 7',
+      'Zendesk-RateLimit-Tickets-Index', 'total=100; remaining=99; resets=10, total=100; remaining=99; resets=10',
+    ),
+    now,
+  );
+  assert.deepEqual(
+    got.limits.map((l) => l.remaining),
+    [7, 5, 0, 3, 8, 99],
+  );
 });
 
 test('legacy name is validated', () => {
@@ -334,6 +357,38 @@ test('discord', () => {
   assert.deepEqual(g.sources, ['retry-after']);
   assert.deepEqual(g.limits, []);
   assert.equal(g.waitFor(), 65000);
+  assert.equal(g.global, true);
+  assert.equal(g.scope, 'global');
+  assert.equal(got.global, false);
+  assert.equal(got.scope, undefined);
+
+  // Per-route and shared 429s keep the route headers and are not global.
+  const u = parse(
+    hdr('Retry-After', '2', 'X-RateLimit-Limit', '10', 'X-RateLimit-Remaining', '0', 'X-RateLimit-Bucket', 'abcd', 'X-RateLimit-Scope', 'User'),
+    now,
+  );
+  assert.equal(u.global, false);
+  assert.equal(u.scope, 'user');
+  assert.equal(u.limits[0].name, 'abcd');
+  const shared = new Headers();
+  shared.append('X-RateLimit-Scope', 'shared');
+  shared.append('X-RateLimit-Scope', 'shared');
+  const sh = parse(shared, now);
+  assert.equal(sh.global, false);
+  assert.equal(sh.scope, 'shared');
+  assert.deepEqual(sh.sources, []);
+  for (const [h, global, scope] of [
+    [hdr('X-RateLimit-Global', 'True'), true, undefined],
+    [hdr('X-RateLimit-Scope', 'global'), true, 'global'],
+    [hdr('X-RateLimit-Global', 'false', 'X-RateLimit-Scope', 'user'), false, 'user'],
+    [hdr('X-RateLimit-Global', '1'), false, undefined],
+    [hdr('X-RateLimit-Scope', 'a b'), false, undefined],
+    [hdr('X-RateLimit-Scope', '\u212Aey'), false, undefined],
+  ]) {
+    const i = parse(h, now);
+    assert.equal(i.global, global, JSON.stringify(h));
+    assert.equal(i.scope, scope, JSON.stringify(h));
+  }
 
   assert.equal(parse(hdr('X-RateLimit-Remaining', '1', 'X-RateLimit-Resource', 'core', 'X-RateLimit-Bucket', 'abcd'), now).limits[0].name, 'core');
   assert.equal(parse(hdr('X-RateLimit-Remaining', '1', 'X-RateLimit-Bucket', 'a b'), now).limits[0].name, 'default');

@@ -91,7 +91,7 @@ const res = await fetchRetry('https://api.example.com/v1/things', { method: 'POS
 | `ietf-legacy` | `RateLimit-Limit`, `-Remaining`, `-Reset`, plus GitLab's `-Name`, `-Observed`, `-ResetTime` | seconds, Unix s (GitLab) | [draft 06](https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-ratelimit-headers-06), [GitLab](https://docs.gitlab.com/administration/settings/user_and_ip_rate_limits/) |
 | `openai` | `x-ratelimit-{limit,remaining,reset}-{name}` | `1s`, `6m0s`, `20ms`, or seconds | [OpenAI](https://developers.openai.com/api/docs/guides/rate-limits), [Azure OpenAI](https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/quota), [Groq](https://console.groq.com/docs/rate-limits), [Mistral](https://docs.mistral.ai/resources/known-limitations) |
 | `anthropic` | `anthropic-ratelimit-{name}-{limit,remaining,reset}`, `anthropic-priority-*`, `anthropic-fast-*` | RFC 3339 | [Anthropic](https://platform.claude.com/docs/en/api/rate-limits) |
-| `x-ratelimit` | `x-ratelimit-{limit,remaining,used,reset,resource}`, plus Discord's `-reset-after` and `-bucket` | Unix s or ms, seconds (`-reset-after`) | [GitHub](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api), [OpenRouter](https://openrouter.ai/docs/api-reference/limits), [Discord](https://docs.discord.com/developers/topics/rate-limits), [Reddit](https://support.reddithelp.com/hc/en-us/articles/16160319875092-Reddit-Data-API-Wiki) |
+| `x-ratelimit` | `x-ratelimit-{limit,remaining,used,reset,resource}`, plus Discord's `-reset-after` and `-bucket` (and `-global` and `-scope` on a 429, read into `global` and `scope`) | Unix s or ms, seconds (`-reset-after`) | [GitHub](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api), [OpenRouter](https://openrouter.ai/docs/api-reference/limits), [Discord](https://docs.discord.com/developers/topics/rate-limits), [Reddit](https://support.reddithelp.com/hc/en-us/articles/16160319875092-Reddit-Data-API-Wiki) |
 | `x-ratelimit-named` | `x-ratelimit-{name}-{limit,remaining,reset}` | Unix ms (Linear), or by size | [Linear](https://linear.app/developers/rate-limiting) |
 | `x-rate-limit` | `x-rate-limit-{limit,remaining,reset}`, `x-app-limit-24hour-*`, `x-user-limit-24hour-*`, plus Mapbox's `-interval` and Zendesk's bare `x-rate-limit` | Unix s | [X](https://docs.x.com/x-api/fundamentals/rate-limits), [Mapbox](https://docs.mapbox.com/api/), [Zendesk](https://developer.zendesk.com/documentation/api-basics/best-practices/best-practices-for-avoiding-rate-limiting) |
 | `hubspot` | `X-HubSpot-RateLimit-{Max,Remaining,Interval-Milliseconds}`, `-Daily`, `-Daily-Remaining` | none | [HubSpot](https://developers.hubspot.com/docs/developer-tooling/platform/usage-guidelines) |
@@ -144,9 +144,11 @@ const res = await fetchRetry('https://api.example.com/v1/things', { method: 'POS
 - **Discord** names each limit by `X-RateLimit-Bucket`. The bucket leaves out the route's top-level
   resource (channel, guild or webhook id), and routes with different ids can have separate limits, so
   key a queue on the bucket plus that id. `X-RateLimit-Reset-After` is read before the absolute
-  `X-RateLimit-Reset`, so a wrong local clock doesn't change the wait. A global 429 has no bucket
-  headers: it sends `Retry-After`, `X-RateLimit-Global` and `X-RateLimit-Scope`, and only
-  `Retry-After` is read. The JSON body's `retry_after` is more precise if you need sub-second waits.
+  `X-RateLimit-Reset`, so a wrong local clock doesn't change the wait. On a 429 Discord also sends
+  `X-RateLimit-Scope` (`user`, `global` or `shared`), which fills `scope`, and on a global one
+  `X-RateLimit-Global: true`. Either one sets `global`: pause every queue, not just this route's. A
+  `shared` 429 comes from a per-resource limit and doesn't count toward Discord's invalid request limit.
+  The JSON body's `retry_after` is more precise than `Retry-After` if you need sub-second waits.
 - **Reddit** sends `X-Ratelimit-Used` and `-Remaining` but no limit, so `max` is their sum. Reddit
   calls all three values approximate. Whenever `x-ratelimit-limit` is missing or unreadable and both
   of the others are present, `max` is filled the same way.
@@ -167,8 +169,12 @@ const res = await fetchRetry('https://api.example.com/v1/things', { method: 'POS
   returns the same type. The types only need `status`, `headers` and an optional `body` from the
   response, so they compile without the DOM lib. The returned function is typed as the one you passed,
   but extra properties on it (a mock's `.calls`, Bun's `fetch.preconnect`) are not copied over.
-- Header names are matched case-insensitively. fetch `Headers` joins repeated fields with `, `, which
-  is fine for `RateLimit` but means a repeated numeric header is skipped.
+- **Repeated headers.** The first non-empty value of an unstructured header wins and every `RateLimit`
+  line is read. fetch `Headers` (and some proxies) join repeated lines with `", "`, so
+  `Retry-After: 5` sent twice arrives as `5, 5`. Those values are split back at the commas (HTTP
+  dates stay whole) and the first non-empty piece is used. `RateLimit`, `RateLimit-Policy` and
+  `RateLimit-Limit` are lists and are read whole.
+- Header names are matched case-insensitively.
 
 ## License
 

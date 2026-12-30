@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.0
+
+Matches Go ratehdr v0.5.0.
+
+- Discord: on a 429, `X-RateLimit-Global` and `X-RateLimit-Scope` are read into the new `RateLimitInfo`
+  fields `global` and `scope`. `global` is true when either header says the limit is global; then pause
+  every queue. They add no limit and no scheme.
+- A value joined from repeated header lines with `", "` (fetch `Headers` always does this, and some
+  proxies do) is split back at the commas and the first non-empty piece is used, as the Swift port
+  already did. HTTP dates stay whole, and `RateLimit`, `RateLimit-Policy` and `RateLimit-Limit` are
+  still read whole as lists. Before, a value like `5, 5` was not a number, so the header was
+  skipped.
+
 ## 0.4.0
 
 Matches Go ratehdr v0.4.0.
