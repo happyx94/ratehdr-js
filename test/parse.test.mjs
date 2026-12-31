@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parse, SCHEMES } from '../dist/esm/index.js';
 import { parseReset, parseCount, kindOf, parseDuration, parseHTTPDate, splitJoined } from '../dist/esm/parse.js';
+import { parseSFList } from '../dist/esm/sf.js';
 
 const now = Date.UTC(2026, 11, 22, 2, 15, 0);
 const after = (ms) => new Date(now + ms);
@@ -414,6 +415,49 @@ test('malformed IETF fields are ignored', () => {
   assert.deepEqual(parse(hdr('RateLimit-Policy', '"";q=0', 'RateLimit', '"";a=1'), now).limits, []);
   const info = parse(hdr('RateLimit', '"a";w=1, "b";a=2'), now);
   assert.deepEqual(info.limits.map((l) => l.name), ['b']);
+});
+
+test('IETF structured field values', () => {
+  const sf = (v) => {
+    const it = parseSFList('a;x=' + v);
+    return it === undefined ? 'malformed' : it[0].params.get('x');
+  };
+  // Integers: at most 15 digits.
+  assert.deepEqual(sf('123456789012345'), { kind: 'i', i: 123456789012345, s: '' });
+  assert.deepEqual(sf('-123456789012345'), { kind: 'i', i: -123456789012345, s: '' });
+  assert.equal(sf('1234567890123456'), 'malformed');
+  // Decimals: 1 to 12 integer digits, 1 to 3 fraction digits, kept as text.
+  assert.deepEqual(sf('123456789012.123'), { kind: 'd', i: 0, s: '123456789012.123' });
+  assert.deepEqual(sf('1.50'), { kind: 'd', i: 0, s: '1.50' });
+  for (const v of ['1234567890123.1', '1.1234', '-.5', '1.', '-']) assert.equal(sf(v), 'malformed', v);
+  // Booleans, explicit and bare.
+  assert.deepEqual(sf('?0'), { kind: '?', i: 0, s: '' });
+  assert.deepEqual(sf('?1'), { kind: '?', i: 1, s: '' });
+  assert.deepEqual(parseSFList('a;x')[0].params.get('x'), { kind: '?', i: 1, s: '' });
+  for (const v of ['?', '?2', '?1x']) assert.equal(sf(v), 'malformed', v);
+  // Strings: only \" and \\ escapes, printable ASCII only.
+  assert.deepEqual(sf('"a\\"b\\\\c"'), { kind: 's', i: 0, s: 'a"b\\c' });
+  for (const v of ['"a\\x"', '"caf\u00e9"', '"tab\there"']) assert.equal(sf(v), 'malformed', v);
+  // No whitespace between an item and its parameters.
+  assert.equal(parseSFList('"a"  ;q=5'), undefined);
+  assert.deepEqual(parseSFList('   '), []);
+});
+
+test('IETF policy names and parameter types', () => {
+  const names = (v) => parse(hdr('RateLimit-Policy', v), now).limits.map((l) => [l.name, l.max, l.windowMs]);
+  assert.deepEqual(names('"a\\"b";q=5'), [['a"b', 5, undefined]]);
+  assert.deepEqual(names('*tok;q=3'), [['*tok', 3, undefined]]);
+  // q and w must be Integers: a decimal drops that limit or that window.
+  assert.deepEqual(names('"a";q=10.5, "b";q=2'), [['b', 2, undefined]]);
+  assert.deepEqual(names('"a";q=5;w=60.0'), [['a', 5, undefined]]);
+  // Unknown parameters of any type are skipped.
+  assert.deepEqual(names('"a";q=5;flag;x=?0;y=:cmVx:;w=60'), [['a', 5, 60 * S]]);
+  // A malformed member makes the whole field malformed, as RFC 9651 says.
+  assert.deepEqual(names('"a";q=5, "b";q=1.2345'), []);
+  assert.deepEqual(names('"a";q=5;pk=:not base64!:'), []);
+  // A malformed policy does not take the RateLimit field down with it.
+  const info = parse(hdr('RateLimit-Policy', '"a";q=1.2345', 'RateLimit', '"a";r=3;t=10'), now);
+  assert.deepEqual(info.limits.map((l) => [l.name, l.max, l.remaining, l.reset]), [['a', undefined, 3, after(10 * S)]]);
 });
 
 test('IETF multiple field lines', () => {

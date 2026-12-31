@@ -133,6 +133,26 @@ test('does not retry a stream body', async () => {
   assert.equal(f.calls.length, 1);
 });
 
+test('does not retry an async iterable body', async () => {
+  const f = fake(res(429, { 'retry-after-ms': '1' }), res(200));
+  async function* body() {
+    yield new TextEncoder().encode('x');
+  }
+  const r = await withRetry(f)('https://example.test/', { method: 'POST', body: body(), duplex: 'half' });
+  assert.equal(r.status, 429);
+  assert.equal(f.calls.length, 1);
+});
+
+test('a signal aborted before the wait starts rejects without sleeping', async () => {
+  const f = fake(res(429, { 'retry-after': '30' }), res(200));
+  const ac = new AbortController();
+  const t0 = Date.now();
+  const p = withRetry(f, { onWait: () => ac.abort(new Error('gone')) })('https://example.test/', { signal: ac.signal });
+  await assert.rejects(p, /gone/);
+  assert.ok(Date.now() - t0 < 1000);
+  assert.equal(f.calls.length, 1);
+});
+
 test('abort during the wait rejects with the signal reason', async () => {
   const f = fake(res(429, { 'retry-after': '30' }), res(200));
   const ac = new AbortController();
