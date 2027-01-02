@@ -121,9 +121,12 @@ const res = await fetchRetry('https://api.example.com/v1/things', { method: 'POS
 - **Groq** `-requests` headers count per day and `-tokens` per minute, but the headers do not say so.
 - **Anthropic** rounds token `remaining` to the nearest thousand, so 0 does not always mean empty.
   The undocumented `anthropic-ratelimit-unified-*` headers are skipped.
-- **Linear** sends `requests`, `complexity` and, when one endpoint has its own limit,
-  `endpoint-requests` buckets. `X-RateLimit-Endpoint-Name` and `X-Complexity` are not read. Other
-  APIs that put the bucket name first are read the same way.
+- **Linear** sends `requests` and `complexity` buckets. When a query or mutation has its own
+  [request limit](https://linear.app/developers/rate-limiting#query--and-mutation--specific-request-limits),
+  `X-RateLimit-Endpoint-Name` gives that limit its name (for example, `issueCreate`). The name
+  stays `endpoint-requests` if the header is missing, invalid or matches another bucket ignoring
+  case. The kind stays `requests`. `X-Complexity` is not read. Other APIs that put the bucket
+  name first are read the same way.
 - **X** gives the per-endpoint window (15 minutes on most endpoints) the name `default` and the posting caps `app-24hour` and
   `user-24hour`. When the daily user cap is spent, `waitFor()` returns the time until it resets,
   which can be hours; `withRetry` hands that response back instead of sleeping past `maxWaitMs`.

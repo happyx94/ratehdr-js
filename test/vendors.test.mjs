@@ -65,10 +65,48 @@ test('linear endpoint limit', () => {
   );
   assert.deepEqual(got.sources, ['retry-after', 'x-ratelimit-named']);
   assert.deepEqual(got.limits, [
-    lim('endpoint-requests', 'requests', 'x-ratelimit-named', 10, 0, after(30 * S)),
+    lim('issueCreate', 'requests', 'x-ratelimit-named', 10, 0, after(30 * S)),
     lim('requests', 'requests', 'x-ratelimit-named', 2500, 2400, after(H)),
   ]);
   assert.equal(got.waitFor(), 30 * S);
+});
+
+test('linear endpoint falls back to the bucket name for missing or invalid names', () => {
+  const key = 'X-RateLimit-Endpoint-Name';
+  const remaining = 'X-RateLimit-Endpoint-Requests-Remaining';
+  const want = [lim('endpoint-requests', 'requests', 'x-ratelimit-named', undefined, 3)];
+  assert.deepEqual(parse(hdr(remaining, '3'), now).limits, want);
+  for (const name of ['', 'has space', 'issue/create', 'a'.repeat(65)]) {
+    assert.deepEqual(parse(hdr(remaining, '3', key, name), now).limits, want, name);
+  }
+  assert.deepEqual(parse(hdr(key, 'issueCreate'), now).limits, []);
+});
+
+test('linear endpoint name cannot shadow another bucket', () => {
+  for (const name of ['requests', 'Requests']) {
+    const got = parse(
+      hdr(
+        'X-RateLimit-Requests-Remaining', '5',
+        'X-RateLimit-Endpoint-Requests-Remaining', '3',
+        'X-RateLimit-Endpoint-Name', name,
+      ),
+      now,
+    );
+    assert.deepEqual(got.limits, [
+      lim('endpoint-requests', 'requests', 'x-ratelimit-named', undefined, 3),
+      lim('requests', 'requests', 'x-ratelimit-named', undefined, 5),
+    ]);
+  }
+});
+
+test('linear endpoint uses the first non-empty name without inferring a new kind or window', () => {
+  for (const name of ['issueCreate', 'Tokens-minute']) {
+    const got = parse(
+      hdr('x-ratelimit-endpoint-requests-remaining', '3', 'x-ratelimit-endpoint-name', ` , ${name}, next`),
+      now,
+    );
+    assert.deepEqual(got.limits, [lim(name, 'requests', 'x-ratelimit-named', undefined, 3)]);
+  }
 });
 
 test('name-first parser leaves the other x-ratelimit forms alone', () => {

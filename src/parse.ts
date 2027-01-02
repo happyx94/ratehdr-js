@@ -754,7 +754,14 @@ function parseNamed(vals: Map<string, string>, nowMs: number): Limit[] {
     if (name === 'over') continue; // x-ratelimit-over-limit: yes (Fireworks), a flag, not a bucket
     group(groups, name, field, v);
   }
-  return buildLimits(groups, 'x-ratelimit-named', nowMs);
+  const limits = buildLimits(groups, 'x-ratelimit-named', nowMs);
+  const name = vals.get('x-ratelimit-endpoint-name');
+  if (name !== undefined && isLimitName(name) && !groups.has(name.toLowerCase())) {
+    // Derive the kind and window from the bucket before applying Linear's endpoint name.
+    const endpoint = limits.find((l) => l.name === 'endpoint-requests');
+    if (endpoint) endpoint.name = name;
+  }
+  return limits;
 }
 
 // x-rate-limit-{limit,remaining,reset} and the X API's 24-hour families
