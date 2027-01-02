@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Linear: use `X-RateLimit-Endpoint-Name` for an endpoint's request limit when the name is valid
+  and doesn't collide with another bucket.
+
 ## 0.5.0
 
 Matches Go ratehdr v0.5.0.
